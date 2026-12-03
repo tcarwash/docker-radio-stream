@@ -36,6 +36,29 @@ def grid(lat, lon):
     x=min(359.999999,max(0,lon+180)); y=min(179.999999,max(0,lat+90))
     return chr(65+int(x//20))+chr(65+int(y//10))+str(int(x%20//2))+str(int(y%10))
 
+def grid_center(locator):
+    """Center of a 2/4/6/8-character Maidenhead cell, in degrees."""
+    g=locator.strip().upper()
+    if not re.fullmatch(r'[A-R]{2}(?:[0-9]{2}(?:[A-X]{2}(?:[0-9]{2})?)?)?',g):
+        raise ValueError('Target grid must be a 2, 4, 6 or 8 character Maidenhead locator')
+    lon=(ord(g[0])-65)*20-180; lat=(ord(g[1])-65)*10-90
+    dx,dy=20,10
+    if len(g)>=4:
+        dx/=10; dy/=10
+        lon+=int(g[2])*dx; lat+=int(g[3])*dy
+    if len(g)>=6:
+        dx/=24; dy/=24
+        lon+=(ord(g[4])-65)*dx; lat+=(ord(g[5])-65)*dy
+    if len(g)>=8:
+        dx/=10; dy/=10
+        lon+=int(g[6])*dx; lat+=int(g[7])*dy
+    return lat+dy/2,lon+dx/2
+
+def distance_km(lat,lon,target):
+    a,b=map(math.radians,(lat,target[0]))
+    x=math.sin((b-a)/2)**2+math.cos(a)*math.cos(b)*math.sin(math.radians(target[1]-lon)/2)**2
+    return 12742*math.asin(math.sqrt(max(0,min(1,x))))
+
 def directory():
     with urlopen(DIRECTORY,timeout=12) as r:
         if r.geturl()!=DIRECTORY: raise ValueError('unexpected directory redirect')
@@ -120,14 +143,19 @@ STRATEGIES=('global','regional','round-robin','snr','activity','random')
 def region_match(r,restrict):
     return not restrict or r['region'] in ([restrict] if isinstance(restrict,str) else restrict)
 
-def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None, *, strategy="global", activity=None, seed=""):
+def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None, *, strategy="global", activity=None, seed="", target=None, max_distance=None):
     out=[]
     for r in candidates(rows,frequency):
         key=(r['id'],r['host'],r['port'])
         if key not in rules or r['id'] in used or not region_match(r,restrict): continue
         r.update(rules[key])
         if when-history.get(r['id'],0)<60*r['cooldown_minutes']: continue
+        if target is not None:
+            r['distance_km']=distance_km(r['lat'],r['lon'],target)
+            if max_distance is not None and r['distance_km']>max_distance: continue
         out.append(r)
+    if target is not None:
+        return sorted(out,key=lambda r:(r['distance_km'],-r['snr'],-r['free'],r['id']))
     if strategy not in STRATEGIES:raise ValueError('Unknown rotation strategy')
     if strategy=='snr':
         order=lambda r:(-r['snr'],-r['free'],-score(r,when,previous),r['id'])
@@ -180,7 +208,7 @@ def audio_age(path):
     try: return max(0,time.time()-path.stat().st_mtime)
     except FileNotFoundError:return None
 
-def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None, strategy="global", activity_root=None):
+def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None, strategy="global", activity_root=None, target_grid=None, max_distance=None):
     from radio import spawn, terminate
     from tuning_status import write_status
     rules=approved(rules_path)
@@ -190,6 +218,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     health_path=Path(history_path).with_name('kiwi-health.json')
     try: health=json.loads(health_path.read_text())
     except FileNotFoundError: health={}
+    target=grid_center(target_grid) if target_grid else None
     if strategy=='regional' and not restrict:raise ValueError('Regional rotation requires at least one --region')
     activity_path=Path(history_path).with_name('kiwi-activity.json')
     try: activity=json.loads(activity_path.read_text())
@@ -205,7 +234,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
     lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
     def publish(status):
-        write_status(dict(status,rotation_strategy=strategy,**(lifecycle.status() if rolling else {})))
+        write_status(dict(status,rotation_strategy='fixed-grid' if target else strategy,**({'target_grid':target_grid} if target else {}),**(lifecycle.status() if rolling else {})))
     any_audio=False
     previous=None
     stop=False; rx=playback=None
@@ -214,14 +243,14 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         stop=True
     old={s:signal.signal(s,halt) for s in (signal.SIGINT,signal.SIGTERM)}
     try:
-        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict,strategy=strategy,activity=activity,seed=seed)
+        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict,strategy=strategy,activity=activity,seed=seed,target=target,max_distance=max_distance)
         if not pool and not continuous: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
         while not stop and time.monotonic()<deadline:
             # In continuous mode, the persisted cooldown is the reuse gate.
             # Bounded sessions retain the original one-visit-per-ID rule.
             if continuous: rules=approved(rules_path)
             eligible_rules=available_rules(rules,health)
-            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous,strategy=strategy,activity=activity,seed=seed)
+            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous,strategy=strategy,activity=activity,seed=seed,target=target,max_distance=max_distance)
             if not pool:
                 if not continuous:
                     print('Approved receiver pool exhausted; ending stream',flush=True); break
@@ -242,10 +271,10 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 print(lifecycle.error,flush=True); return False
             r=pool[0]
             if not continuous: used.add(r['id'])
-            seconds=min(dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
+            seconds=min(float('inf') if target else dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
             next_seed=uuid.uuid4().hex
-            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r,strategy=strategy,activity=activity,seed=next_seed)
+            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r,strategy=strategy,activity=activity,seed=next_seed,target=target,max_distance=max_distance)
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
             status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
@@ -253,6 +282,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                         timezone=r['timezone'],jump_at=jump,started_at=time.time(),next_receiver=next_r['name'] if next_r else None,
                         next_country=next_r['country'] if next_r else None,next_region=next_r['region'] if next_r else None,
                         next_grid=next_r['grid'] if next_r else None)
+            if target is not None:
+                status.update(distance_km=round(r["distance_km"],1),next_distance_km=round(next_r["distance_km"],1) if next_r else None)
             publish(status)
             # Mark conservatively before opening: an interrupted/failed attempt also consumes cooldown.
             history[r['id']]=jump; atomic_json(history_path,history)
@@ -262,6 +293,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                  '--connect-retries=1','--busy-retries=1','--socket-timeout=10','--tlimit='+str(max(1,math.ceil(seconds)))]
             hour=local_hour(r,time.time())
             _,window=activity_window(hour)
+            if target is not None: print(f'Fixed target {target_grid}: {r["distance_km"]:.1f} km from cell center',flush=True)
             print('Listening:',r['name'],r['country'],f'local {int(hour):02d}:{int(hour*60)%60:02d} ({window});',round(seconds),'seconds',flush=True)
             heartbeat.unlink(missing_ok=True)
             rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat)))
@@ -331,11 +363,17 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         write_status({'state':'idle'})
         for s,h in old.items(): signal.signal(s,h)
 
-def discover(frequency,restrict=None,limit=25):
-    rows=sorted((r for r in candidates(directory(),frequency) if region_match(r,restrict)),
-                key=lambda r:-score(r,time.time()))
+def discover(frequency,restrict=None,limit=25,target_grid=None,max_distance=None):
+    target=grid_center(target_grid) if target_grid else None
+    rows=list(r for r in candidates(directory(),frequency) if region_match(r,restrict))
+    if target is not None:
+        for r in rows:r['distance_km']=distance_km(r['lat'],r['lon'],target)
+        rows=[r for r in rows if max_distance is None or r['distance_km']<=max_distance]
+        rows.sort(key=lambda r:(r['distance_km'],-r['snr'],r['id']))
+    else:rows.sort(key=lambda r:-score(r,time.time()))
     for r in rows[:limit]:
-        print(f"{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
+        distance=f"{r['distance_km']:.1f} km  " if target is not None else ''
+        print(f"{distance}{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
     print(f'{len(rows)} candidates; not permission to stream.')
 
 if __name__=='__main__':

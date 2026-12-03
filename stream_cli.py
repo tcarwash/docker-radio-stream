@@ -15,7 +15,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rx-freq-khz", type=float, default=os.environ.get("RX_FREQ_KHZ", "7110"))
     p.add_argument("--minutes", type=int, default=None)
-    p.add_argument("--continuous", action="store_true", help="Run Twitch Kiwi rotation until stopped")
+    p.add_argument("--continuous", action="store_true", help="Run Twitch Kiwi reception until stopped")
     p.add_argument("--rollover-hours", type=float, default=24, help="Twitch encoder rollover interval (1–46 hours)")
     p.add_argument("--offline-seconds", type=int, default=120, help="Offline gap between planned broadcasts (30–600 seconds)")
     p.add_argument("--output", help="Local file or streaming URL; overrides provider")
@@ -28,7 +28,10 @@ def main():
     p.add_argument("--no-title-update", action="store_true")
     p.add_argument("--receiver", choices=("configured","kiwi"), default="configured")
     from kiwi_director import STRATEGIES, REGIONS
-    p.add_argument("--rotate", choices=STRATEGIES)
+    selection=p.add_mutually_exclusive_group()
+    selection.add_argument("--rotate", choices=STRATEGIES)
+    selection.add_argument("--target-grid",help="Fixed Maidenhead target; nearest eligible Kiwi, no scheduled dwell hops")
+    p.add_argument("--max-distance-km",type=float,help="Optional maximum distance from target grid center")
     p.add_argument("--dwell-minutes", type=int, default=20)
     p.add_argument("--region", choices=REGIONS, action="append", help="Restrict to region; repeat to select several")
     p.add_argument("--activity-recordings",default=os.environ.get("KIWI_ACTIVITY_RECORDINGS"),help="Data2G native recorder root (detected burst statistics)")
@@ -36,11 +39,18 @@ def main():
     args = p.parse_args()
     if not -20 <= args.stream_gain_db <= 18:
         p.error("--stream-gain-db must be -20 to 18")
+    if args.target_grid:
+        from kiwi_director import grid_center
+        try:grid_center(args.target_grid)
+        except ValueError as exc:p.error(str(exc))
+        args.target_grid=args.target_grid.strip().upper()
+    if args.max_distance_km is not None and (not args.target_grid or not 0<args.max_distance_km<=20016):
+        p.error("--max-distance-km requires --target-grid and must be positive, at most 20016")
     if args.discover:
         from kiwi_director import discover
-        discover(args.rx_freq_khz,args.region)
+        discover(args.rx_freq_khz,args.region,target_grid=args.target_grid,max_distance=args.max_distance_km)
         return 0
-    rotating = args.rotate is not None or args.receiver == "kiwi"
+    rotating = args.rotate is not None or args.receiver == "kiwi" or args.target_grid is not None
     if args.rotate=="regional" and not args.region:p.error("--rotate regional requires --region")
     if not 1 <= args.dwell_minutes <= 120:
         p.error("--dwell-minutes must be 1–120")
@@ -107,7 +117,8 @@ def main():
                                 env.get("KIWI_HISTORY_FILE","/state/kiwi-history.json"),args.region,
                                 continuous=args.continuous,rollover_hours=args.rollover_hours,
                                 offline_seconds=args.offline_seconds,refresh_title=refresh_title,
-                                strategy=args.rotate or "global",activity_root=args.activity_recordings) else 1
+                                strategy=args.rotate or "global",activity_root=args.activity_recordings,
+                                target_grid=args.target_grid,max_distance=args.max_distance_km) else 1
             refresh_title()
             write_status({"state": "starting", "frequency_khz": cfg.frequency, "mode": cfg.mode, "passband_hz": cfg.passband,
                           "receiver": cfg.receiver["name"]})

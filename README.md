@@ -304,3 +304,36 @@ activity statistics. The strategy has no historical observations until
 new visits are completed. Directory SNR is a receiver-wide metric and
 the actual next receiver can differ from the preview if availability
 changes.
+
+### Fixed-location Kiwi reception
+
+Specify a Maidenhead locator instead of a rotation strategy:
+
+```sh
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
+  --target-grid CN85 --minutes 20
+```
+
+Accepts 2-, 4-, 6- and 8-character locators, case-insensitively.
+Selects the closest eligible enabled Kiwi by great-circle distance to
+the target cell center, using its advertised GPS location. No scheduled
+dwell hops: it stays until session end, receiver limit, manual skip or
+connection failure. If time remains, it tries the next closest eligible
+receiver. Continuous Twitch mode also works with a fixed target,
+subject to permitted cooldowns, and waits if no receiver is eligible.
+The VFO displays the target grid, receiver distance and fallback.
+Optionally set --max-distance-km 300 to prevent far-away fallback.
+The target is a selection coordinate, not the actual Ragtime receive-home
+locator, which remains the actual receiver location.
+
+Preview the live directory sorted by distance without connecting:
+
+```sh
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
+  --target-grid CN85 --max-distance-km 300 --discover
+```
+
+Discovery includes unapproved candidates; sessions only use the enabled
+pool and respect health, capacity, frequency coverage, exclusion and
+cooldown restrictions. Geographic proximity is not a guarantee of
+propagation or reception quality.

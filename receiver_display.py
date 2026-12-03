@@ -134,10 +134,15 @@ def display_model(status, now=None):
         left_b=max(0,int((status.get("broadcast_resume_at") or now)-now+0.999))
         broadcast=f"STREAM {bstate.upper()}  ·  {left_b//60:02d}:{left_b%60:02d}"
     elif bstate=="waiting":broadcast="STREAM PAUSED · waiting for SDR"
-    return dict(broadcast=broadcast,phase=phase,accent=accent,header=({"global":"GLOBAL RX","regional":"REGIONAL RX","snr":"SNR RX","round-robin":"ROUND ROBIN","activity":"ACTIVITY RX","random":"RANDOM RX"}.get(status.get("rotation_strategy"),"GLOBAL RX")) if global_rx else "RECEIVER VFO",
+    target=status.get("target_grid")
+    if target:
+        distance=status.get("distance_km")
+        location=f"Target {target}" + (f"  ·  {distance:g} km away" if distance is not None else "")
+        if status.get("country"): receiver=f"{status['country']} · {status.get('grid','')} · {receiver}"
+    return dict(broadcast=broadcast,phase=phase,accent=accent,header=({"global":"GLOBAL RX","regional":"REGIONAL RX","snr":"SNR RX","round-robin":"ROUND ROBIN","activity":"ACTIVITY RX","random":"RANDOM RX","fixed-grid":"FIXED GRID"}.get(status.get("rotation_strategy"),"GLOBAL RX")) if global_rx else "RECEIVER VFO",
         region=REGIONS.get(status.get("region"),""),frequency=freq,mode=mode,bw=bw,
         location=location,receiver=receiver,next=footer,countdown=f"{left//60:02d}:{left%60:02d}" if end else "—:—",
-        fraction=frac, next_caption="NEXT RECEIVER · PLANNED" if nxt else "SESSION",
+        fraction=frac, next_caption=("FALLBACK · IF NEEDED" if target else "NEXT RECEIVER · PLANNED") if nxt else "SESSION",
         can_skip=state in ("kiwi_requested","kiwi_connecting") and bool(status.get("visit") and status.get("receiver_id")),
         footer_color="#e7b85f" if nxt or switching else "#9aaec0")
 
