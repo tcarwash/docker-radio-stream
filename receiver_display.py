@@ -134,7 +134,7 @@ def display_model(status, now=None):
         left_b=max(0,int((status.get("broadcast_resume_at") or now)-now+0.999))
         broadcast=f"STREAM {bstate.upper()}  ·  {left_b//60:02d}:{left_b%60:02d}"
     elif bstate=="waiting":broadcast="STREAM PAUSED · waiting for SDR"
-    return dict(broadcast=broadcast,phase=phase,accent=accent,header="GLOBAL RX" if global_rx else "RECEIVER VFO",
+    return dict(broadcast=broadcast,phase=phase,accent=accent,header=({"global":"GLOBAL RX","regional":"REGIONAL RX","snr":"SNR RX","round-robin":"ROUND ROBIN","activity":"ACTIVITY RX","random":"RANDOM RX"}.get(status.get("rotation_strategy"),"GLOBAL RX")) if global_rx else "RECEIVER VFO",
         region=REGIONS.get(status.get("region"),""),frequency=freq,mode=mode,bw=bw,
         location=location,receiver=receiver,next=footer,countdown=f"{left//60:02d}:{left%60:02d}" if end else "—:—",
         fraction=frac, next_caption="NEXT RECEIVER · PLANNED" if nxt else "SESSION",

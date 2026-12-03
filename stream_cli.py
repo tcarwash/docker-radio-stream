@@ -27,9 +27,11 @@ def main():
     p.add_argument("--title", help="Override automatic Twitch title")
     p.add_argument("--no-title-update", action="store_true")
     p.add_argument("--receiver", choices=("configured","kiwi"), default="configured")
-    p.add_argument("--rotate", choices=("global",))
+    from kiwi_director import STRATEGIES, REGIONS
+    p.add_argument("--rotate", choices=STRATEGIES)
     p.add_argument("--dwell-minutes", type=int, default=20)
-    p.add_argument("--region", choices=("oceania","east-asia","south-asia","europe","africa-middle-east","south-america","north-america-east","north-america-west","other"))
+    p.add_argument("--region", choices=REGIONS, action="append", help="Restrict to region; repeat to select several")
+    p.add_argument("--activity-recordings",default=os.environ.get("KIWI_ACTIVITY_RECORDINGS"),help="Data2G native recorder root (detected burst statistics)")
     p.add_argument("--discover", action="store_true", help="List Kiwi directory candidates without connecting")
     args = p.parse_args()
     if not -20 <= args.stream_gain_db <= 18:
@@ -38,7 +40,8 @@ def main():
         from kiwi_director import discover
         discover(args.rx_freq_khz,args.region)
         return 0
-    rotating = args.rotate == "global" or args.receiver == "kiwi"
+    rotating = args.rotate is not None or args.receiver == "kiwi"
+    if args.rotate=="regional" and not args.region:p.error("--rotate regional requires --region")
     if not 1 <= args.dwell_minutes <= 120:
         p.error("--dwell-minutes must be 1–120")
     if rotating and args.audio_source != "auto":
@@ -103,7 +106,8 @@ def main():
                 return 0 if run(cfg,args.minutes,args.dwell_minutes,env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json"),
                                 env.get("KIWI_HISTORY_FILE","/state/kiwi-history.json"),args.region,
                                 continuous=args.continuous,rollover_hours=args.rollover_hours,
-                                offline_seconds=args.offline_seconds,refresh_title=refresh_title) else 1
+                                offline_seconds=args.offline_seconds,refresh_title=refresh_title,
+                                strategy=args.rotate or "global",activity_root=args.activity_recordings) else 1
             refresh_title()
             write_status({"state": "starting", "frequency_khz": cfg.frequency, "mode": cfg.mode, "passband_hz": cfg.passband,
                           "receiver": cfg.receiver["name"]})

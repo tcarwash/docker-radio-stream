@@ -36,3 +36,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends wmctrl librsvg2
 USER radio
 
 ENV DESKTOP_ONLY=1 RECEIVER_VFO=1 APP_COMMAND=/opt/launch-stream.sh STREAM_TITLE_PREFIX="Ragtime | Radio Arcade + PixelQSO" KIWI_HISTORY_FILE=/state/arcade/kiwi-history.json XDG_DATA_HOME=/state/arcade/data XDG_CONFIG_HOME=/state/arcade/config RADIO_ARCADE_HOME=/state/arcade
+
+ENV KIWI_ACTIVITY_RECORDINGS=/state/arcade/modem-recordings

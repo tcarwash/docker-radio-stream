@@ -18,3 +18,4 @@
 !stream.sh
 !rotation_control.py
 !broadcast_lifecycle.py
+!receiver_activity.py

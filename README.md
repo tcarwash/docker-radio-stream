@@ -269,3 +269,38 @@ Encoder-running status is local, not independent Twitch API verification.
 This mode is opt-in and stays attached to the manually launched director.
 Container or host restarts do not automatically launch a new continuous
 session. Normal desktop launch remains idle.
+
+### Rotation strategies
+
+Use --rotate with one of:
+- global (default): local evening activity windows first, then SNR and capacity.
+- regional: same ranking, restricted to one or more --region arguments.
+- round-robin: least recently visited eligible receiver first, stable ID breaks ties.
+- snr: highest directory-reported SNR first (not measured signal strength on the tuned frequency).
+- activity: learned Data2G detected-burst rate by receiver, tuned frequency and local hour; optimistic exploration bonus. Falls back to global ranking before observations exist.
+- random: uniformly shuffled eligible receiver IDs at each handoff, with a stable preview seed.
+
+All strategies honor frequency coverage, enabled receiver selection, spare slots,
+exclusions, cooldowns and operator limits. Repeat --region to select several
+regions with any strategy.
+
+Example:
+```sh
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
+  --rotate regional --region north-america-east --region north-america-west \
+  --continuous
+```
+
+Activity learning is independent of selection strategy. Set
+KIWI_ACTIVITY_RECORDINGS or --activity-recordings to the native Data2G
+recording root (Ragtime example: /state/arcade/modem-recordings).
+The director counts newly recorded non-lost RX burst detections during
+completed audio visits, excluding failed and manually skipped visits.
+These are not CRC-verified decoded messages. Observations are stored in
+kiwi-activity.json alongside kiwi-history.json, grouped by receiver,
+frequency and local hour at visit start. A recorder restart during a
+visit invalidates the sample. No payload or callsign is saved in the
+activity statistics. The strategy has no historical observations until
+new visits are completed. Directory SNR is a receiver-wide metric and
+the actual next receiver can differ from the preview if availability
+changes.

@@ -8,6 +8,8 @@ import signal
 import subprocess
 import time
 import uuid
+import hashlib
+from receiver_activity import cursor, detected_since, observe, rank_value
 from rotation_control import consume_skip
 from broadcast_lifecycle import EncoderLifecycle
 from datetime import datetime, timezone
@@ -113,15 +115,36 @@ def score(r,when,previous=None):
     # A 30-point tier gap exceeds all within-tier terms combined.
     return tier*30+time_fit+quality+continuity
 
-def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None):
+STRATEGIES=('global','regional','round-robin','snr','activity','random')
+
+def region_match(r,restrict):
+    return not restrict or r['region'] in ([restrict] if isinstance(restrict,str) else restrict)
+
+def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None, *, strategy="global", activity=None, seed=""):
     out=[]
     for r in candidates(rows,frequency):
         key=(r['id'],r['host'],r['port'])
-        if key not in rules or r['id'] in used or (restrict and r['region']!=restrict): continue
+        if key not in rules or r['id'] in used or not region_match(r,restrict): continue
         r.update(rules[key])
         if when-history.get(r['id'],0)<60*r['cooldown_minutes']: continue
         out.append(r)
-    return sorted(out,key=lambda r:(-score(r,when,previous),r['id']))
+    if strategy not in STRATEGIES:raise ValueError('Unknown rotation strategy')
+    if strategy=='snr':
+        order=lambda r:(-r['snr'],-r['free'],-score(r,when,previous),r['id'])
+    elif strategy=='round-robin':
+        # Least recently visited, stable ID breaks ties. Persisted cooldown history.
+        order=lambda r:(history.get(r['id'],0),r['id'])
+    elif strategy=='random':
+        # Stable per handoff seed, so preview and actual ranking agree if pool unchanged.
+        order=lambda r:hashlib.sha256(f"{seed}|{r['id']}".encode()).digest()
+    elif strategy=='activity':
+        if activity:
+            order=lambda r:(-rank_value(activity,r['id'],frequency,local_hour(r,when)),-score(r,when,previous),r['id'])
+        else:
+            order=lambda r:(-score(r,when,previous),r['id'])
+    else:
+        order=lambda r:(-score(r,when,previous),r['id'])
+    return sorted(out,key=order)
 
 def atomic_json(path,data):
     p=Path(path); p.parent.mkdir(parents=True,exist_ok=True)
@@ -157,7 +180,7 @@ def audio_age(path):
     try: return max(0,time.time()-path.stat().st_mtime)
     except FileNotFoundError:return None
 
-def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None):
+def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None, strategy="global", activity_root=None):
     from radio import spawn, terminate
     from tuning_status import write_status
     rules=approved(rules_path)
@@ -167,6 +190,11 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     health_path=Path(history_path).with_name('kiwi-health.json')
     try: health=json.loads(health_path.read_text())
     except FileNotFoundError: health={}
+    if strategy=='regional' and not restrict:raise ValueError('Regional rotation requires at least one --region')
+    activity_path=Path(history_path).with_name('kiwi-activity.json')
+    try: activity=json.loads(activity_path.read_text())
+    except FileNotFoundError: activity={}
+    seed=uuid.uuid4().hex
     heartbeat=Path('/run/radio/kiwi-audio-heartbeat')
     used=set()
     try: rows=directory()
@@ -177,7 +205,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
     lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
     def publish(status):
-        write_status(dict(status,**lifecycle.status()) if rolling else status)
+        write_status(dict(status,rotation_strategy=strategy,**(lifecycle.status() if rolling else {})))
     any_audio=False
     previous=None
     stop=False; rx=playback=None
@@ -186,14 +214,14 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         stop=True
     old={s:signal.signal(s,halt) for s in (signal.SIGINT,signal.SIGTERM)}
     try:
-        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict)
+        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict,strategy=strategy,activity=activity,seed=seed)
         if not pool and not continuous: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
         while not stop and time.monotonic()<deadline:
             # In continuous mode, the persisted cooldown is the reuse gate.
             # Bounded sessions retain the original one-visit-per-ID rule.
             if continuous: rules=approved(rules_path)
             eligible_rules=available_rules(rules,health)
-            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous)
+            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous,strategy=strategy,activity=activity,seed=seed)
             if not pool:
                 if not continuous:
                     print('Approved receiver pool exhausted; ending stream',flush=True); break
@@ -216,7 +244,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             if not continuous: used.add(r['id'])
             seconds=min(dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
-            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r)
+            next_seed=uuid.uuid4().hex
+            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r,strategy=strategy,activity=activity,seed=next_seed)
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
             status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
@@ -240,6 +269,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             rx.stdout.close()
             failed=False; got_audio=False; encoder_failed=False; skipped=None
             startup=time.monotonic()
+            mark=None; audio_start=None; sample_hour=None
             while not stop and time.monotonic()<end:
                 before=(lifecycle.process,lifecycle.reason)
                 if not lifecycle.tick():
@@ -258,6 +288,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 age=audio_age(heartbeat)
                 if age is not None and age<=STALL_TIMEOUT and not got_audio:
                     got_audio=True; any_audio=True
+                    audio_start=time.monotonic(); sample_hour=local_hour(r,time.time())
+                    mark=cursor(activity_root)
                     status['state']='kiwi_requested'; publish(status)
                     publish_grid(r['grid'],jump)
                 if rx.poll() is not None or playback.poll() is not None:
@@ -271,6 +303,13 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             publish_grid()
             history[r['id']]=max(time.time(),history[r['id']]); atomic_json(history_path,history)
             if got_audio: previous=r
+            if got_audio and not (failed or skipped or stop or encoder_failed) and audio_start is not None:
+                count=detected_since(mark,activity_root)
+                if count is not None:
+                    observe(activity,r['id'],cfg.frequency,sample_hour,time.monotonic()-audio_start,count)
+                    atomic_json(activity_path,activity)
+                    print(f"Activity sample: {count} detected bursts",flush=True)
+            seed=next_seed
             if encoder_failed: return False
             if not stop and not skipped and (failed or got_audio):
                 entry=update_health(health,r['id'],'failed' if failed else 'ok')
@@ -293,7 +332,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         for s,h in old.items(): signal.signal(s,h)
 
 def discover(frequency,restrict=None,limit=25):
-    rows=sorted((r for r in candidates(directory(),frequency) if not restrict or r['region']==restrict),
+    rows=sorted((r for r in candidates(directory(),frequency) if region_match(r,restrict)),
                 key=lambda r:-score(r,time.time()))
     for r in rows[:limit]:
         print(f"{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
