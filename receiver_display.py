@@ -5,7 +5,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import os
 import tempfile
-from rotation_control import request_skip
+from rotation_control import request_skip, request_override
+from narration import RX_SOURCE,MIC_SOURCE,muted,mute
 from pathlib import Path
 
 DEFAULT_STATUS_PATH = '/run/radio/tuning-status.json'
@@ -139,10 +140,11 @@ def display_model(status, now=None):
         distance=status.get("distance_km")
         location=f"Target {target}" + (f"  ·  {distance:g} km away" if distance is not None else "")
         if status.get("country"): receiver=f"{status['country']} · {status.get('grid','')} · {receiver}"
-    return dict(broadcast=broadcast,phase=phase,accent=accent,header=({"global":"GLOBAL RX","regional":"REGIONAL RX","snr":"SNR RX","round-robin":"ROUND ROBIN","activity":"ACTIVITY RX","random":"RANDOM RX","fixed-grid":"FIXED GRID"}.get(status.get("rotation_strategy"),"GLOBAL RX")) if global_rx else "RECEIVER VFO",
+    return dict(broadcast=broadcast,phase=phase,accent=accent,header=({"global":"GLOBAL RX","regional":"REGIONAL RX","snr":"SNR RX","round-robin":"ROUND ROBIN","activity":"ACTIVITY RX","random":"RANDOM RX","fixed-grid":"FIXED GRID","manual":"MANUAL RX"}.get(status.get("rotation_strategy"),"GLOBAL RX")) if global_rx else "RECEIVER VFO",
         region=REGIONS.get(status.get("region"),""),frequency=freq,mode=mode,bw=bw,
         location=location,receiver=receiver,next=footer,countdown=f"{left//60:02d}:{left%60:02d}" if end else "—:—",
         fraction=frac, next_caption=("FALLBACK · IF NEEDED" if target else "NEXT RECEIVER · PLANNED") if nxt else "SESSION",
+        can_control=global_rx and bool(status.get("control_session")),
         can_skip=state in ("kiwi_requested","kiwi_connecting") and bool(status.get("visit") and status.get("receiver_id")),
         footer_color="#e7b85f" if nxt or switching else "#9aaec0")
 
@@ -203,6 +205,86 @@ def main():
         dialog.geometry(f"+{max(0,root.winfo_x()+130)}+{root.winfo_y()+45}")
         dialog.grab_set()
         dialog.focus_set()
+    def override(action,value="",session=None):
+        try:request_override(session or current.get("control_session"),action,value)
+        except (OSError,ValueError) as exc:
+            from tkinter import messagebox
+            messagebox.showerror("Director control",str(exc),parent=root)
+    def pick_receiver():
+        choices=list(current.get("control_choices",[]))
+        if current.get("receiver_id") and not any(x["id"]==current["receiver_id"] for x in choices):
+            choices.insert(0,dict(id=current["receiver_id"],name=current.get("receiver","Current"),country=current.get("country",""),grid=current.get("grid","")))
+        session=current.get("control_session")
+        dialog=tk.Toplevel(root);dialog.title("Select receiver");dialog.attributes("-topmost",True)
+        dialog.configure(bg=bg);dialog.transient(root)
+        query=tk.StringVar()
+        tk.Label(dialog,text="Choose an eligible receiver",bg=bg,fg=fg).pack(padx=12,pady=8)
+        entry=tk.Entry(dialog,textvariable=query,width=60);entry.pack(padx=12,pady=4)
+        listing=tk.Listbox(dialog,width=72,height=12,bg=panel,fg=fg,selectbackground="#345b62")
+        listing.pack(padx=12,pady=6,fill="both",expand=True)
+        shown=[]
+        def update(*_):
+            shown.clear();listing.delete(0,"end")
+            for r in choices:
+                label=f"{r['country']} · {r['grid']} · {r['name']}"
+                if query.get().casefold() in label.casefold():
+                    shown.append(r);listing.insert("end",label)
+            if shown:listing.selection_set(0)
+        def select(*_):
+            if listing.curselection():
+                try:request_override(session,"receiver",shown[listing.curselection()[0]]["id"])
+                except (OSError,ValueError):pass
+                dialog.destroy()
+        query.trace_add("write",update);update()
+        listing.bind("<Double-Button-1>",select)
+        tk.Button(dialog,text="Take control",command=select).pack(pady=8)
+        dialog.grab_set();entry.focus_set()
+    def pick_grid():
+        from tkinter import simpledialog
+        session=current.get("control_session")
+        value=simpledialog.askstring("Target grid","Maidenhead locator (e.g. CN85 or JN36):",parent=root)
+        if value:
+            try:
+                from kiwi_director import grid_center
+                grid_center(value)
+                request_override(session,"grid",value)
+            except (ValueError,OSError) as exc:
+                from tkinter import messagebox
+                messagebox.showerror("Invalid target",str(exc),parent=root)
+    def menu(event):
+        m=tk.Menu(root,tearoff=False,bg=panel,fg=fg,activebackground="#345b62",activeforeground=fg)
+        if current.get("visit") and current.get("receiver_id"):
+            m.add_command(label="Skip receiver…",command=do_skip)
+        else:m.add_command(label="Skip receiver…",state="disabled")
+        if current.get("control_session"):
+            session=current["control_session"]
+            m.add_separator()
+            m.add_command(label="Choose receiver…",command=pick_receiver)
+            m.add_command(label="Target grid…",command=pick_grid)
+            countries=tk.Menu(m,tearoff=False,bg=panel,fg=fg)
+            names={r.get("country") for r in current.get("control_choices",[])}
+            if current.get("country"):names.add(current["country"])
+            for name in sorted(n for n in names if n):
+                countries.add_command(label=name,command=lambda n=name,s=session:override("country",n,s))
+            m.add_cascade(label="Target country",menu=countries)
+            m.add_command(label="Return to auto",command=lambda s=session:override("auto",session=s),state="normal" if current.get("manual_override") else "disabled")
+            if current.get("control_error"):
+                m.add_command(label=current["control_error"],state="disabled")
+        m.add_separator()
+        for source,label in ((RX_SOURCE,"Receiver audio"),(MIC_SOURCE,"Microphone")):
+            state=muted(source)
+            def toggle(s=source,v=state):
+                try:mute(s,not v)
+                except Exception as exc:
+                    from tkinter import messagebox
+                    messagebox.showerror("Audio control",str(exc),parent=root)
+            m.add_command(label=f"{'Unmute' if state else 'Mute'} {label}" if state is not None else f"{label} unavailable",command=toggle,state="normal" if state is not None else "disabled")
+        try:m.tk_popup(event.x_root,event.y_root)
+        finally:m.grab_release()
+    audio_state={RX_SOURCE:None,MIC_SOURCE:None}
+    def refresh_audio():
+        for source in audio_state:audio_state[source]=muted(source)
+        root.after(2000,refresh_audio)
     def paint(m):
         c.delete("all")
         c.create_rectangle(0,0,width-1,height-1,outline=line,width=1)
@@ -223,10 +305,15 @@ def main():
         txt(25,123,m["next_caption"],"tiny",muted)
         txt(25,140,m["next"],"label",fg,max_width=440)
         txt(width-25,125,m["countdown"],"clock",m["footer_color"],anchor="ne")
-        if m["can_skip"]:
+        flags=[]
+        if audio_state[RX_SOURCE] is True:flags.append("RX MUTED")
+        if audio_state[MIC_SOURCE] is False:flags.append("MIC OPEN")
+        if flags:txt(342,87," · ".join(flags),"tiny","#e7b85f",max_width=202)
+        if current.get("control_error"):txt(342,104,current["control_error"],"tiny","#e7b85f",max_width=295)
+        if m["can_skip"] or m["can_control"] or any(v is not None for v in audio_state.values()):
             c.create_rectangle(551,82,635,104,fill=panel,outline=line,tags="skip")
-            c.create_text(593,93,text="Skipping…" if pending_visit==current.get("visit") else "Skip  ›",font=fonts["tiny"],fill=m["accent"],tags="skip")
-            c.tag_bind("skip","<Button-1>",lambda e:do_skip())
+            c.create_text(593,93,text="Control  ▾",font=fonts["tiny"],fill=m["accent"],tags="skip")
+            c.tag_bind("skip","<Button-1>",menu)
         c.create_rectangle(15,height-7,width-15,height-3,fill=line,outline="")
         if m["fraction"]>0:
             c.create_rectangle(15,height-7,15+(width-30)*m["fraction"],height-3,fill=m["accent"],outline="")
@@ -239,6 +326,7 @@ def main():
         if not getattr(root,"_drag",None):return
         x,y=root._drag
         root.geometry(f"+{event.x_root-x}+{event.y_root-y}")
+    c.bind("<Button-3>",menu)
     c.bind("<ButtonPress-1>",begin_drag)
     c.bind("<B1-Motion>",drag)
     def refresh():
@@ -250,6 +338,7 @@ def main():
             current.clear();paint(display_model({}))
         root.after(500,refresh)
     refresh()
+    root.after(0,refresh_audio)
     root.mainloop()
 
 if __name__=="__main__":

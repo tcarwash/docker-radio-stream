@@ -10,7 +10,7 @@ import time
 import uuid
 import hashlib
 from receiver_activity import cursor, detected_since, observe, rank_value
-from rotation_control import consume_skip
+from rotation_control import consume_skip, consume_override
 from broadcast_lifecycle import EncoderLifecycle
 from datetime import datetime, timezone
 from pathlib import Path
@@ -219,6 +219,9 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     try: health=json.loads(health_path.read_text())
     except FileNotFoundError: health={}
     target=grid_center(target_grid) if target_grid else None
+    override=None
+    control_session=uuid.uuid4().hex
+    control_error=''
     if strategy=='regional' and not restrict:raise ValueError('Regional rotation requires at least one --region')
     activity_path=Path(history_path).with_name('kiwi-activity.json')
     try: activity=json.loads(activity_path.read_text())
@@ -233,8 +236,52 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     deadline=float('inf') if continuous else time.monotonic()+minutes*60
     rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
     lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
+    def selection(when, used_ids, prior, seed_value, rules_now):
+        ids=used_ids
+        active_target=target
+        active_restrict=restrict
+        radius=max_distance
+        if override:
+            action,value=override
+            active_target=grid_center(value) if action=='grid' else None
+            active_restrict=None
+            radius=None
+            ids=set()
+            if action=='receiver':rules_now={k:v for k,v in rules_now.items() if k[0]==value}
+            if action=='country':rules_now={k:v for k,v in rules_now.items() if v['country'].casefold()==value.casefold()}
+        return ranked(rows,rules_now,cfg.frequency,when,ids,history,active_restrict,prior,strategy=strategy,activity=activity,seed=seed_value,target=active_target,max_distance=radius)
     def publish(status):
-        write_status(dict(status,rotation_strategy='fixed-grid' if target else strategy,**({'target_grid':target_grid} if target else {}),**(lifecycle.status() if rolling else {})))
+        selected=override[1] if override else None
+        grid_label=selected if override and override[0]=='grid' else target_grid if not override else None
+        # Include all eligible approved choices, regardless of the automatic region restriction.
+        choices=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),set(),history)
+        choices=[{k:r[k] for k in ('id','name','country','grid','snr')} for r in choices]
+        data=dict(status,rotation_strategy='manual' if override else 'fixed-grid' if target else strategy,control_session=control_session,control_choices=choices,control_error=control_error,manual_override=list(override) if override else None,**({'target_grid':grid_label} if grid_label else {}),**(lifecycle.status() if rolling else {}))
+        write_status(data)
+    def apply_control(current=None):
+        nonlocal override,control_error
+        request=consume_override(control_session)
+        if request is None:return False
+        action,value=request
+        old=override
+        if action=='auto':
+            override=None;control_error=''
+            return old is not None
+        if action=='grid':
+            try:grid_center(value)
+            except ValueError:
+                control_error='Invalid Maidenhead locator';return False
+            value=value.strip().upper()
+        override=(action,value)
+        # Do not disconnect a working receiver for a currently unavailable target.
+        matches_current=current is not None and ((action=='receiver' and current['id']==value) or (action=='country' and current['country'].casefold()==value.casefold()))
+        if matches_current:
+            control_error=''
+            return False
+        if not selection(time.time(),set(),None,seed,available_rules(rules,health)):
+            override=old;control_error='No eligible receiver for requested target';return False
+        control_error=''
+        return True
     any_audio=False
     previous=None
     stop=False; rx=playback=None
@@ -250,16 +297,18 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             # Bounded sessions retain the original one-visit-per-ID rule.
             if continuous: rules=approved(rules_path)
             eligible_rules=available_rules(rules,health)
-            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous,strategy=strategy,activity=activity,seed=seed,target=target,max_distance=max_distance)
+            apply_control()
+            pool=selection(time.time(),used,previous,seed,eligible_rules)
             if not pool:
-                if not continuous:
+                if not continuous and not override:
                     print('Approved receiver pool exhausted; ending stream',flush=True); break
                 if not lifecycle.tick(eligible=False):
                     print(lifecycle.error,flush=True); return False
                 publish(dict(state='kiwi_waiting',frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband))
                 print('No eligible receiver; waiting 60 seconds before directory refresh',flush=True)
                 wake=time.monotonic()+60
-                while not stop and time.monotonic()<wake:
+                while not stop and time.monotonic()<min(wake,deadline):
+                    if apply_control():break
                     time.sleep(min(1,max(0,wake-time.monotonic())))
                 if stop: break
                 try: rows=directory()
@@ -271,10 +320,11 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 print(lifecycle.error,flush=True); return False
             r=pool[0]
             if not continuous: used.add(r['id'])
-            seconds=min(float('inf') if target else dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
+            seconds=min(float('inf') if target or override else dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
             next_seed=uuid.uuid4().hex
-            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r,strategy=strategy,activity=activity,seed=next_seed,target=target,max_distance=max_distance)
+            nxt=selection(jump,used|{r['id']},r,next_seed,available_rules(rules,health))
+            nxt=[x for x in nxt if x['id']!=r['id']]
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
             status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
@@ -282,8 +332,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                         timezone=r['timezone'],jump_at=jump,started_at=time.time(),next_receiver=next_r['name'] if next_r else None,
                         next_country=next_r['country'] if next_r else None,next_region=next_r['region'] if next_r else None,
                         next_grid=next_r['grid'] if next_r else None)
-            if target is not None:
-                status.update(distance_km=round(r["distance_km"],1),next_distance_km=round(next_r["distance_km"],1) if next_r else None)
+            if "distance_km" in r:
+                status.update(distance_km=round(r["distance_km"],1),next_distance_km=round(next_r["distance_km"],1) if next_r and "distance_km" in next_r else None)
             publish(status)
             # Mark conservatively before opening: an interrupted/failed attempt also consumes cooldown.
             history[r['id']]=jump; atomic_json(history_path,history)
@@ -293,7 +343,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                  '--connect-retries=1','--busy-retries=1','--socket-timeout=10','--tlimit='+str(max(1,math.ceil(seconds)))]
             hour=local_hour(r,time.time())
             _,window=activity_window(hour)
-            if target is not None: print(f'Fixed target {target_grid}: {r["distance_km"]:.1f} km from cell center',flush=True)
+            if "distance_km" in r: print(f'Target distance: {r["distance_km"]:.1f} km from cell center',flush=True)
             print('Listening:',r['name'],r['country'],f'local {int(hour):02d}:{int(hour*60)%60:02d} ({window});',round(seconds),'seconds',flush=True)
             heartbeat.unlink(missing_ok=True)
             rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat)))
@@ -308,6 +358,16 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     print(lifecycle.error,flush=True)
                     encoder_failed=True; break
                 if before!=(lifecycle.process,lifecycle.reason):
+                    publish(status)
+                old_control=(override,control_error)
+                if apply_control(r):
+                    skipped='override'
+                    break
+                if old_control!=(override,control_error):
+                    follow=selection(jump,used|{r['id']},r,next_seed,available_rules(rules,health))
+                    next_choice=next((x for x in follow if x['id']!=r['id']),None) if end<deadline-1 else None
+                    for field in ('country','region','grid','name'):
+                        status['next_'+('receiver' if field=='name' else field)]=next_choice[field] if next_choice else None
                     publish(status)
                 skipped=consume_skip(visit,r['id'])
                 if skipped:

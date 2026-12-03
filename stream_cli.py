@@ -3,6 +3,7 @@
 import argparse
 import os
 import sys
+import subprocess
 import json
 import tempfile
 from pathlib import Path
@@ -10,6 +11,8 @@ from radio import configure
 from session import session_lock, _run_locked
 from tuning_status import write_status
 from broadcast_audio import filtered_command
+from narration import narration_sources
+from contextlib import nullcontext
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -24,6 +27,7 @@ def main():
     p.add_argument("--stream-gain-db", type=float, default=float(os.environ.get("STREAM_GAIN_DB","8")), help="Broadcast-only audio gain in dB (default 8); peak limiter always enabled")
     p.add_argument("--mode", choices=("usb","lsb","am"), default=os.environ.get("RX_MODE","usb"))
     p.add_argument("--bandwidth-hz",type=int, default=int(os.environ.get("RX_BANDWIDTH_HZ","3000")))
+    p.add_argument("--no-narration", action="store_true", help="Disable broadcast-only microphone mixer")
     p.add_argument("--title", help="Override automatic Twitch title")
     p.add_argument("--no-title-update", action="store_true")
     p.add_argument("--receiver", choices=("configured","kiwi"), default="configured")
@@ -92,12 +96,12 @@ def main():
         if not cfg.stream_output:
             raise ValueError("Configure a streaming key or specify --output")
         original_stream_command=cfg.stream_command
-        cfg.stream_command=lambda: filtered_command(original_stream_command(), args.stream_gain_db)
+        cfg.stream_command=lambda: filtered_command(original_stream_command(), args.stream_gain_db, narration=not args.no_narration)
         source = args.audio_source
         if source == "auto":
             source = "websdr" if cfg.receiver.get("type") == "websdr" else "kiwi"
         command = cfg.websdr_command() if source == "websdr" else None
-        with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")):
+        with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")), (nullcontext() if args.no_narration else narration_sources()):
             def refresh_title():
                 if cfg.stream_provider != "twitch" or args.no_title_update: return
                 from twitch_live import default_title, set_title, TwitchError
@@ -126,7 +130,7 @@ def main():
                 return 0 if _run_locked(args.minutes, source, cfg, command) else 1
             finally:
                 write_status({"state": "idle"})
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"Session error: {exc}", file=sys.stderr)
         return 1
 

@@ -337,3 +337,48 @@ Discovery includes unapproved candidates; sessions only use the enabled
 pool and respect health, capacity, frequency coverage, exclusion and
 cooldown restrictions. Geographic proximity is not a guarantee of
 propagation or reception quality.
+
+### Live director takeover and narration
+
+The VFO Control menu (also available by right-clicking the VFO) includes
+Skip, Choose receiver, Target grid, Target country and Return to auto.
+A manual receiver selection uses the current eligible enabled pool and
+pins the receiver ID; a grid or country selection is a temporary geographic
+target. Manual overrides suspend scheduled dwell hops, but never bypass
+operator limits, cooldowns, capacity, or exclusions. A current visit already
+started with a shorter dwell retains its original connection deadline.
+Unavailable targets are rejected before disconnecting the current receiver.
+If a pinned receiver later becomes unavailable, the director waits for it
+rather than silently moving elsewhere. Return to auto restores the exact
+original strategy, regional restrictions and fixed-grid selection.
+Overrides are session-local and do not change saved approvals. A stale
+request from a previous session is ignored.
+
+The shared stream CLI now creates two independent PulseAudio inputs:
+broadcast_rx (receiver audio) and broadcast_mic.monitor (narration). FFmpeg
+mixes them with the existing peak limiter. The modem still uses
+rx_audio_input, and narration is never connected to it or to a radio.
+Receiver audio and microphone can be muted/unmuted separately in the VFO
+menu. The microphone starts muted for every session and no physical
+microphone is opened automatically. MIC OPEN means unmuted, not that
+a capture device is connected. Set --no-narration to use the legacy
+single-input encoder.
+
+noVNC does not forward a browser microphone. For remote narration,
+run narrate.py on your own computer with Python 3, FFmpeg and an
+authenticated SSH connection to the Docker host. Select your microphone
+explicitly. Windows example (list devices with
+ffmpeg -list_devices true -f dshow -i dummy):
+
+```sh
+python narrate.py --ssh user@stream-host --container ragtime_stream-radio-1 --format dshow --input "audio=Your Microphone Name"
+```
+
+On Linux use --format pulse --input YOUR_SOURCE_NAME; macOS uses
+--format avfoundation --input ":DEVICE_INDEX". No public audio port
+is exposed. SSH access must already authorize docker exec. The helper
+sends raw 48 kHz mono PCM only while running. Unmute Microphone in the
+Control menu when ready, mute it before ending narration, and Ctrl+C
+to stop the local capture. A disconnected feed is silent; mute remains
+under the director's control until the next session. Do not expose
+VNC or Docker access to untrusted clients.
