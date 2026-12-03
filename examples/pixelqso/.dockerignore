@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!sources/
+!sources/**
+!launch-stream.sh
+!receiver-home.py
+!main.py
+!plugin.json
+**/.git
+**/.env
+**/__pycache__

@@ -1,0 +1,8 @@
+# Optional browser control, using the same authenticated X11 desktop.
+# docker compose -f compose.yaml -f compose.novnc.yaml up -d
+services:
+  radio:
+    ports:
+      - "${NOVNC_BIND:-0.0.0.0}:${NOVNC_PORT:-6080}:6080"
+    environment:
+      NOVNC_ENABLED: "1"

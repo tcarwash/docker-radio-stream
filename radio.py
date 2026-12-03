@@ -22,6 +22,7 @@ class Config:
     passband: tuple[int, int]
     receiver: dict
     app_command: list[str]
+    stream_provider: str | None
     stream_output: str | None
     width: int
     height: int
@@ -62,6 +63,42 @@ def _positive_int(value, name, maximum):
     if not 0 < result <= maximum:
         raise ValueError(f'{name} must be between 1 and {maximum}')
     return result
+
+
+def env_flag(env, name):
+    value = env.get(name, '0').strip().lower()
+    if value in ('1', 'true', 'yes', 'on'):
+        return True
+    if value in ('0', 'false', 'no', 'off', ''):
+        return False
+    raise ValueError(f'{name} must be a boolean (0 or 1)')
+
+
+@dataclass
+class DesktopConfig:
+    app_command: list[str]
+    width: int
+    height: int
+    fps: int
+
+
+def configure_desktop(env):
+    app_command = shlex.split(env.get('APP_COMMAND', 'xterm -geometry 100x30'))
+    if not app_command:
+        raise ValueError('APP_COMMAND cannot be empty')
+    return DesktopConfig(
+        app_command,
+        _positive_int(env.get('WIDTH', '1280'), 'WIDTH', 3840),
+        _positive_int(env.get('HEIGHT', '720'), 'HEIGHT', 2160),
+        _positive_int(env.get('FPS', '15'), 'FPS', 60),
+    )
+
+
+def novnc_command(env):
+    if not env_flag(env, 'NOVNC_ENABLED'):
+        return None
+    return ['websockify', '--web', '/usr/share/novnc',
+            '0.0.0.0:6080', '127.0.0.1:5900']
 
 
 def configure(env):
@@ -111,23 +148,39 @@ def configure(env):
     selected = next((r for r in receivers if r['min_khz'] <= frequency <= r['max_khz']), None)
     if selected is None:
         raise ValueError(f'No configured receiver covers {frequency:g} kHz')
-    app_command = shlex.split(env.get('APP_COMMAND', 'xterm -geometry 100x30'))
-    if not app_command:
-        raise ValueError('APP_COMMAND cannot be empty')
-    key = env.get('YT_STREAM_KEY', '')
+    desktop = configure_desktop(env)
+    youtube_key = env.get('YT_STREAM_KEY', '')
+    twitch_key = env.get('TWITCH_STREAM_KEY', '')
     output = env.get('STREAM_OUTPUT', '')
-    if key and output:
-        raise ValueError('Set either YT_STREAM_KEY or STREAM_OUTPUT, not both')
-    if key and ('/' in key or any(c.isspace() for c in key)):
+    provider = env.get('STREAM_PROVIDER', '').lower()
+    if youtube_key and twitch_key:
+        raise ValueError('Configure only one streaming provider key')
+    if provider and provider not in ('youtube', 'twitch'):
+        raise ValueError('STREAM_PROVIDER must be youtube or twitch')
+    if not provider:
+        provider = 'youtube' if youtube_key else 'twitch' if twitch_key else ''
+    if output and (youtube_key or twitch_key or provider):
+        raise ValueError('Set STREAM_OUTPUT or a streaming provider, not both')
+    if youtube_key and ('/' in youtube_key or any(c.isspace() for c in youtube_key)):
         raise ValueError('Invalid YT_STREAM_KEY')
+    if twitch_key and ('/' in twitch_key or any(c.isspace() for c in twitch_key)):
+        raise ValueError('Invalid TWITCH_STREAM_KEY')
+    if provider == 'youtube' and not youtube_key:
+        raise ValueError('YT_STREAM_KEY is required for YouTube streaming')
+    if provider == 'twitch' and not twitch_key:
+        raise ValueError('TWITCH_STREAM_KEY is required for Twitch streaming')
     if env.get('VNC_PASSWORD_FILE') and not Path(env['VNC_PASSWORD_FILE']).is_file():
         raise ValueError(f"VNC password file missing: {env['VNC_PASSWORD_FILE']}")
-    width = _positive_int(env.get('WIDTH', '1280'), 'WIDTH', 3840)
-    height = _positive_int(env.get('HEIGHT', '720'), 'HEIGHT', 2160)
-    fps = _positive_int(env.get('FPS', '15'), 'FPS', 60)
-    return Config(frequency, mode, passband, selected, app_command,
-                  f'rtmps://a.rtmps.youtube.com/live2/{key}' if key else output or None,
-                  width, height, fps)
+    if output:
+        stream_output = output
+    elif provider == 'youtube':
+        stream_output = f'rtmps://a.rtmps.youtube.com/live2/{youtube_key}'
+    elif provider == 'twitch':
+        stream_output = f'rtmps://live.twitch.tv:443/app/{twitch_key}'
+    else:
+        stream_output = None
+    return Config(frequency, mode, passband, selected, desktop.app_command, provider or None, stream_output,
+                  desktop.width, desktop.height, desktop.fps)
 
 
 def spawn(command, **kwargs):
@@ -172,15 +225,25 @@ def main():
     # RLIMIT_NOFILE (observed: 2147483584), delaying VNC handshakes.
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 8192), hard))
-    cfg = configure(os.environ)
-    write_status({
-        'state': 'configured',
-        'frequency_khz': cfg.frequency,
-        'mode': cfg.mode,
-        'passband_hz': cfg.passband,
-        'receiver': cfg.receiver['name'],
-    }, os.environ.get('TUNING_STATUS_FILE', DEFAULT_STATUS_PATH))
-    print(f"Selected {cfg.receiver['name']} at {cfg.frequency:g} kHz ({cfg.mode}, {cfg.passband} Hz)", flush=True)
+    desktop_only = env_flag(os.environ, 'DESKTOP_ONLY')
+    web_command = novnc_command(os.environ)
+    password_file = os.environ.get('VNC_PASSWORD_FILE', '/config/vnc.pass')
+    if not Path(password_file).is_file() or not os.access(password_file, os.R_OK):
+        raise ValueError(f'VNC password file missing or unreadable: {password_file} (create with x11vnc -storepasswd)')
+    show_vfo = env_flag(os.environ, 'RECEIVER_VFO')
+    if desktop_only:
+        cfg = configure_desktop(os.environ)
+        print('Desktop-only mode: no receiver configuration or tuning HUD', flush=True)
+    else:
+        cfg = configure(os.environ)
+        write_status({
+            'state': 'configured',
+            'frequency_khz': cfg.frequency,
+            'mode': cfg.mode,
+            'passband_hz': cfg.passband,
+            'receiver': cfg.receiver['name'],
+        }, os.environ.get('TUNING_STATUS_FILE', DEFAULT_STATUS_PATH))
+        print(f"Selected {cfg.receiver['name']} at {cfg.frequency:g} kHz ({cfg.mode}, {cfg.passband} Hz)", flush=True)
     os.environ['DISPLAY'] = ':99'
     os.environ['PULSE_SINK'] = 'rx_audio'
     os.environ['PULSE_SERVER'] = 'unix:/run/radio/pulse/native'
@@ -200,20 +263,26 @@ def main():
         wait_ready(['pactl', 'info'], processes['pulse'], 'PulseAudio')
         setup_audio()
         processes['wm'] = spawn(['openbox'])
-        processes['status'] = spawn(['python3', '/opt/radio/tuning_status.py'])
-        password_file = os.environ.get('VNC_PASSWORD_FILE', '/config/vnc.pass')
-        if not Path(password_file).is_file():
-            raise ValueError(f'VNC password file missing: {password_file} (create with x11vnc -storepasswd)')
+        if show_vfo:
+            processes['status'] = spawn(['python3', '/opt/radio/receiver_display.py'])
+        elif not desktop_only:
+            processes['status'] = spawn(['python3', '/opt/radio/tuning_status.py'])
         processes['vnc'] = spawn(['x11vnc', '-display', ':99', '-forever', '-shared',
                                   '-rfbauth', password_file, '-rfbport', '5900', '-noxdamage'])
         print('VNC available on :5900; publish to host loopback only', flush=True)
+        if web_command:
+            processes['novnc'] = spawn(web_command)
+            wait_ready(['python3', '-c',
+                        "from urllib.request import urlopen; urlopen('http://127.0.0.1:6080/vnc.html', timeout=1).close()"],
+                       processes['novnc'], 'noVNC')
+            print('noVNC available on :6080/vnc.html; publish only to loopback or a trusted VPN address', flush=True)
 
         processes['app'] = spawn(cfg.app_command)
         print('Desktop ready. Start a duration-selected session with docker compose exec.', flush=True)
         while not stopping:
             time.sleep(2)
-            for name in ('x', 'pulse', 'wm', 'status', 'vnc'):
-                if processes[name].poll() is not None:
+            for name, process in processes.items():
+                if name != 'app' and process.poll() is not None:
                     raise RuntimeError(f'{name} exited')
             if processes['app'].poll() is not None:
                 print('app exited; restarting in 5 seconds', flush=True)

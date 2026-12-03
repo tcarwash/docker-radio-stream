@@ -1,0 +1,20 @@
+services:
+  radio:
+    build:
+      context: ./examples/${STREAM_APP:-ragtime}
+      args:
+        RADIO_STREAM_BASE: ghcr.io/tcarwash/radio-stream:base
+    image: radio-stream:${STREAM_APP:-ragtime}-example
+    environment:
+      DESKTOP_ONLY: "1"
+      RECEIVER_VFO: "1"
+      NOVNC_ENABLED: "1"
+      APP_COMMAND: "${APP_COMMAND:?Set the application launch command in .env}"
+      WIDTH: "1920"
+      HEIGHT: "1080"
+      ARCADE_CALLSIGN: "${ARCADE_CALLSIGN:-N0TEST}"
+      STATION_LOCATOR: "${STATION_LOCATOR:-}"
+      STREAM_TITLE_PREFIX: "${STREAM_TITLE_PREFIX:-Radio}"
+      KIWI_HISTORY_FILE: /state/kiwi-history.json
+    ports:
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"

@@ -1,0 +1,235 @@
+"""Write and display requested tuning and the WebSDR page's local state."""
+import json
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import os
+import tempfile
+from rotation_control import request_skip
+from pathlib import Path
+
+DEFAULT_STATUS_PATH = '/run/radio/tuning-status.json'
+
+
+def write_status(status, path=DEFAULT_STATUS_PATH):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, prefix='.tuning-', delete=False) as staging:
+        json.dump(status, staging)
+        staging.flush()
+        os.fsync(staging.fileno())
+    os.replace(staging.name, path)
+
+
+def format_status(status):
+    state = status.get('state')
+    if state == 'kiwi_handoff':
+        return "GLOBAL RX · SWITCHING\n" + str(status.get("next_country") or "Selecting receiver")
+    if state in ("kiwi_connecting", "kiwi_requested"):
+        freq = float(status["frequency_khz"])/1000
+        low,high = status["passband_hz"]
+        try: local=datetime.now(ZoneInfo(status["timezone"])).strftime("%H:%M")
+        except (KeyError,ValueError): local=""
+        left=max(0,int(status["jump_at"]-time.time()))
+        next_name=status.get("next_country")
+        next_line=f"Next (planned): {next_name} · {status.get('next_grid','')}" if next_name else "Final receiver · session ends"
+        return "\n".join([f"GLOBAL RX · {freq:.3f} MHz {status['mode'].upper()} · {high-low:g} Hz",
+                           f"{status['country']} · {status['grid']} · {local} local",
+                           status["receiver"][:55],next_line,f"In {left//60:02d}:{left%60:02d}"])
+    if state == 'idle':
+        return 'RX STANDBY\nNo receiver connected'
+    if state == 'starting':
+        return f"Connecting: {float(status['frequency_khz'])/1000:.3f} MHz USB\n{status.get('receiver', '')}"
+    if state == 'external':
+        return 'External PulseAudio feed\nFrequency: not reported'
+    if state not in ('configured', 'requested', 'commanded', 'confirmed', 'page_state'):
+        return 'Frequency status unavailable\nProvider readback: unavailable'
+
+    frequency = float(status['frequency_khz']) / 1000
+    mode = str(status.get('mode', '')).upper()
+    third = None
+    if state == 'page_state':
+        first = f'Requested: {frequency:.3f} MHz {mode}'
+        page_mode = str(status.get('page_mode', '')).upper()
+        mapping = 'inverted mapping; page-local state' if status.get('mode_inverted') else 'direct mapping; page-local state'
+        second = f'WebSDR page mode: {page_mode} ({mapping})'
+        low, high = status['passband_hz']
+        third = f'Page passband: {low:g}..{high:g} Hz'
+    elif state == 'confirmed':
+        first = f'Legacy WebSDR page state (not RF-verified): {frequency:.3f} MHz {mode}'
+        low, high = status['passband_hz']
+        second = f'Page passband: {low:g}..{high:g} Hz'
+    elif state == 'configured':
+        first = f'Configured: {frequency:.3f} MHz {mode}'
+        second = 'Provider readback: no active session'
+    elif state == 'commanded':
+        first = f'Requested: {frequency:.3f} MHz {mode}'
+        second = 'Kiwi command sent; readback unavailable'
+    else:
+        first = f'Requested: {frequency:.3f} MHz {mode}'
+        second = 'WebSDR page readback: pending'
+
+    receiver = status.get('receiver')
+    return '\n'.join(item for item in (first, second, third,
+                                       f'Receiver: {receiver}' if receiver else '') if item)
+
+
+# All values are receiver status, not independent RF readback.
+REGIONS = {
+    "africa-middle-east": "AFRICA / MIDDLE EAST",
+    "north-america-east": "NORTH AMERICA EAST",
+    "north-america-west": "NORTH AMERICA WEST",
+    "south-america": "SOUTH AMERICA",
+    "east-asia": "EAST ASIA", "south-asia": "SOUTH ASIA",
+    "oceania": "OCEANIA", "europe": "EUROPE", "other": "GLOBAL",
+}
+
+def display_model(status, now=None):
+    now=time.time() if now is None else now
+    state=status.get("state","idle")
+    global_rx=state.startswith("kiwi_")
+    active=state in ("kiwi_requested","page_state","confirmed","commanded")
+    connecting=state in ("starting","requested","kiwi_connecting")
+    switching=state=="kiwi_handoff"
+    external=state=="external"
+    if switching: phase,accent="SWITCHING","#e7b85f"
+    elif connecting: phase,accent="CONNECTING","#e7b85f"
+    elif active: phase,accent="LISTENING","#7ce4ba"
+    elif external: phase,accent="EXTERNAL AUDIO","#7ce4ba"
+    else: phase,accent="STANDBY","#9aaec0"
+    hz=round(float(status.get("frequency_khz",0))*1000)
+    freq=f"{hz:,}".replace(",",".") if hz else "—.———.———"
+    mode=str(status.get("mode","")).upper()
+    band=status.get("passband_hz")
+    bw=f"{abs(band[1]-band[0])/1000:.1f} kHz" if band else ""
+    local=""
+    if status.get("timezone"):
+        try: local=datetime.fromtimestamp(now,ZoneInfo(status["timezone"])).strftime("%H:%M local")
+        except (KeyError,ValueError): pass
+    location="  ·  ".join(x for x in (status.get("country"),status.get("grid"),local) if x)
+    receiver=status.get("receiver") or ("External PulseAudio feed" if external else "No receiver connected")
+    if not location: location="Receiver audio" if external else "Remote receiver" if active or connecting else "Awaiting session"
+    nxt=status.get("next_country")
+    next_label="  ·  ".join(x for x in (nxt,status.get("next_grid")) if x)
+    if switching:
+        receiver="Selecting next available receiver"
+        location="Receiver handoff"
+    end=status.get("jump_at")
+    start=status.get("started_at")
+    left=max(0,int(end-now+0.999)) if end else 0
+    frac=max(0,min(1,left/max(1,end-start))) if end and start else 0
+    footer=next_label or ("Session ends" if end else "Waiting for receiver" if switching else "Manual tuning" if active or connecting else "—")
+    return dict(phase=phase,accent=accent,header="GLOBAL RX" if global_rx else "RECEIVER VFO",
+        region=REGIONS.get(status.get("region"),""),frequency=freq,mode=mode,bw=bw,
+        location=location,receiver=receiver,next=footer,countdown=f"{left//60:02d}:{left%60:02d}" if end else "—:—",
+        fraction=frac, next_caption="NEXT RECEIVER · PLANNED" if nxt else "SESSION",
+        can_skip=state in ("kiwi_requested","kiwi_connecting") and bool(status.get("visit") and status.get("receiver_id")),
+        footer_color="#e7b85f" if nxt or switching else "#9aaec0")
+
+def main():
+    import tkinter as tk
+    import tkinter.font as tf
+    root=tk.Tk()
+    root.title("Receiver VFO")
+    width,height=650,176
+    root.geometry(f"{width}x{height}+{max(0,root.winfo_screenwidth()-width-12)}+6")
+    root.overrideredirect(True)
+    root.attributes("-topmost",True)
+    bg="#101820"; panel="#17232e"; line="#2a3b48"; fg="#e8f0f7"; muted="#a3b4c2"
+    root.configure(background=bg)
+    c=tk.Canvas(root,width=width,height=height,bg=bg,highlightthickness=0)
+    c.pack(fill="both",expand=True)
+    fonts={
+        "tiny":tf.Font(family="DejaVu Sans",size=8,weight="bold"),
+        "label":tf.Font(family="DejaVu Sans",size=10,weight="bold"),
+        "small":tf.Font(family="DejaVu Sans",size=10),
+        "freq":tf.Font(family="DejaVu Sans Mono",size=30,weight="bold"),
+        "clock":tf.Font(family="DejaVu Sans Mono",size=18,weight="bold"),
+    }
+    def fit(text, font, max_width):
+        if font.measure(text)<=max_width:return text
+        while text and font.measure(text+"…")>max_width:text=text[:-1]
+        return text+"…"
+    def txt(x,y,text,font="small",color=fg,anchor="nw",max_width=None):
+        f=fonts[font]
+        if max_width:text=fit(text,f,max_width)
+        c.create_text(x,y,text=text,font=f,fill=color,anchor=anchor)
+    current={}
+    pending_visit=None
+    def do_skip():
+        nonlocal pending_visit
+        visit=current.get("visit"); receiver=current.get("receiver_id")
+        if not visit or not receiver or pending_visit==visit:return
+        dialog=tk.Toplevel(root)
+        dialog.title("Skip receiver")
+        dialog.configure(bg=bg)
+        dialog.attributes("-topmost",True)
+        dialog.transient(root)
+        tk.Label(dialog,text="Skip this receiver?",bg=bg,fg=fg,font=fonts["label"]).pack(padx=22,pady=(16,6))
+        tk.Label(dialog,text=current.get("receiver","Receiver"),bg=bg,fg=muted,wraplength=350,justify="left").pack(padx=22,pady=(0,8))
+        tk.Label(dialog,text="Skip once, or exclude this SDR from future rotations?",bg=bg,fg=fg,wraplength=350).pack(padx=22,pady=(0,12))
+        def choose(exclude):
+            nonlocal pending_visit
+            try:
+                request_skip(visit,receiver,exclude)
+                pending_visit=visit
+            except OSError:
+                from tkinter import messagebox
+                messagebox.showerror("Skip failed","Unable to send request to receiver director.",parent=dialog)
+            dialog.destroy()
+        buttons=tk.Frame(dialog,bg=bg);buttons.pack(padx=14,pady=(0,16))
+        for label,command in [("Skip once",lambda:choose(False)),("Skip & exclude",lambda:choose(True)),("Cancel",dialog.destroy)]:
+            tk.Button(buttons,text=label,command=command,bg=panel,fg=fg,activebackground=line,activeforeground=fg,relief="flat",padx=9,pady=6).pack(side="left",padx=4)
+        dialog.geometry(f"+{max(0,root.winfo_x()+130)}+{root.winfo_y()+45}")
+        dialog.grab_set()
+        dialog.focus_set()
+    def paint(m):
+        c.delete("all")
+        c.create_rectangle(0,0,width-1,height-1,outline=line,width=1)
+        c.create_rectangle(0,0,4,height,fill=m["accent"],outline="")
+        c.create_oval(15,13,23,21,fill=m["accent"],outline="")
+        txt(30,9,m["header"],"tiny",m["accent"])
+        txt(178,9,m["region"],"tiny",muted,max_width=250)
+        txt(width-14,9,m["phase"],"tiny",m["accent"],anchor="ne")
+        c.create_line(15,29,width-15,29,fill=line)
+        txt(16,34,m["frequency"],"freq")
+        txt(18,83,"  ·  ".join(x for x in (m["mode"],m["bw"]) if x),"label",muted)
+        c.create_line(326,40,326,105,fill=line)
+        txt(342,38,m["location"],"label",fg,max_width=width-356)
+        txt(342,63,m["receiver"],"small",muted,max_width=width-356)
+        # Long receiver names are clipped with an ellipsis.
+        c.create_rectangle(14,112,width-14,height-12,fill=panel,outline="")
+        txt(25,118,m["next_caption"],"tiny",muted)
+        txt(25,136,m["next"],"label",fg,max_width=440)
+        txt(width-25,120,m["countdown"],"clock",m["footer_color"],anchor="ne")
+        if m["can_skip"]:
+            c.create_rectangle(551,82,635,104,fill=panel,outline=line,tags="skip")
+            c.create_text(593,93,text="Skipping…" if pending_visit==current.get("visit") else "Skip  ›",font=fonts["tiny"],fill=m["accent"],tags="skip")
+            c.tag_bind("skip","<Button-1>",lambda e:do_skip())
+        c.create_rectangle(15,height-7,width-15,height-3,fill=line,outline="")
+        if m["fraction"]>0:
+            c.create_rectangle(15,height-7,15+(width-30)*m["fraction"],height-3,fill=m["accent"],outline="")
+    def begin_drag(event):
+        if "skip" in c.gettags("current"):
+            root._drag=None
+            return
+        root._drag=(event.x_root-root.winfo_x(),event.y_root-root.winfo_y())
+    def drag(event):
+        if not getattr(root,"_drag",None):return
+        x,y=root._drag
+        root.geometry(f"+{event.x_root-x}+{event.y_root-y}")
+    c.bind("<ButtonPress-1>",begin_drag)
+    c.bind("<B1-Motion>",drag)
+    def refresh():
+        try:
+            status=json.loads(Path(os.environ.get("TUNING_STATUS_FILE",DEFAULT_STATUS_PATH)).read_text())
+            current.clear();current.update(status)
+            paint(display_model(status))
+        except (OSError,ValueError,KeyError,TypeError):
+            current.clear();paint(display_model({}))
+        root.after(500,refresh)
+    refresh()
+    root.mainloop()
+
+if __name__=="__main__":
+    main()

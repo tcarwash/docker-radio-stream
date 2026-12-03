@@ -9,6 +9,7 @@ WebSDR URL selected by frequency map
   -> rx_audio_input (Radio-Loopback) -> GUI capture application
 Xvfb desktop + rx_audio.monitor -> FFmpeg H.264/AAC -> YouTube RTMPS or local FLV
 Xvfb desktop -> authenticated x11vnc -> host loopback :5900
+                                   -> optional websockify/noVNC :6080 -> browser
 Xvfb desktop -> always-on-top frequency/readback indicator
 ```
 
@@ -21,7 +22,7 @@ This is decoded audio, **not RF/IQ**. An audio spectrum can use it; a receiver's
 3. Create an authenticated VNC password file:
    `docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD/config:/config" --entrypoint x11vnc ghcr.io/tcarwash/radio-stream:base -storepasswd /config/vnc.pass`
    Replace any local test credentials before deployment. Classic VNC uses only the first eight password characters; never expose port 5900 publicly. Use host loopback or `ssh -L 5900:127.0.0.1:5900 your-host`.
-4. Configure `.env` from `.env.example`. Set `APP_COMMAND` to an executable and arguments (not shell syntax). Default `xterm` is a generic placeholder. Set either `YT_STREAM_KEY` or `STREAM_OUTPUT=/recordings/test.flv`, or leave both empty for audio-only operation. Never commit `.env`, print full encoder commands or share full `docker inspect` output: stream keys appear in environment/process arguments.
+4. Configure `.env` from `.env.example`. Set `APP_COMMAND` to an executable and arguments (not shell syntax). Default `xterm` is a generic placeholder. Set `STREAM_PROVIDER=youtube` with `YT_STREAM_KEY`, or `STREAM_PROVIDER=twitch` with `TWITCH_STREAM_KEY`; alternatively set `STREAM_OUTPUT=/recordings/test.flv` for a local test, or leave streaming unset for audio-only operation. Never commit `.env`, print full encoder commands or share full `docker inspect` output: stream keys appear in environment/process arguments.
 5. `mkdir -p recordings` (writable by UID 1000), then `docker compose up -d`. Boot starts the configured GUI, Xvfb, VNC and virtual sound device. It does **not** connect to a receiver or start a broadcast.
 6. Start the default workflow:
    `docker compose exec -T radio python3 /opt/radio/session.py --minutes 5`
@@ -33,6 +34,16 @@ docker compose exec -T -e RX_FREQ_KHZ=7074 -e RX_MODE=usb -e RX_BANDWIDTH_HZ=300
 ```
 
 `RX_FREQ_KHZ` is kHz; mode is `usb`, `lsb`, or `am`; bandwidth is total Hz (USB 0..BW, LSB -BW..0, AM symmetric). The shipped Northern Utah map sends the requested mode directly: USB selects a positive passband and LSB a negative passband. The previous inversion workaround has been removed from the map. The HUD now separates the requested mode from the page's local mode/filter state; the page state is not an RF/audio acknowledgement. A page must implement `setfreqb`, `setmf` and `hook_webaud`; unrelated OpenWebRX pages are not compatible. Listener identity can be passed with `docker compose exec -e WEBSDR_NAME=YOURCALL ...`.
+
+### Cron scheduling
+
+Cron can call the same `session.py` command; no scheduler process needs to run in the container. Each invocation starts receiver/audio/FFmpeg and stops them together after `--minutes`. Set the frequency, mode and bandwidth per cron job with `docker compose exec -e` overrides. For example, this runs a 20-minute USB session at 7.074 MHz every weekday at 18:00:
+
+```cron
+0 18 * * 1-5 cd /path/to/docker_stream && docker compose exec -T -e RX_FREQ_KHZ=7074 -e RX_MODE=usb -e RX_BANDWIDTH_HZ=3000 radio python3 /opt/radio/session.py --minutes 20 >> /var/log/radio-stream.log 2>&1
+```
+
+Use another cron entry for each scheduled frequency/mode block, leaving enough time between entries for the previous session to end. The in-container lock rejects overlaps rather than replacing a running session. Cron uses the stream key configured in Compose; it does not need the key in the crontab.
 
 Example map entry:
 
@@ -54,22 +65,175 @@ Use `FROM ghcr.io/tcarwash/radio-stream:base`, switch to root only to install pa
 
 The GUI inherits `DISPLAY=:99`, the shared `PULSE_SERVER`, `PULSE_SINK=rx_audio`, and `PULSE_SOURCE=rx_audio_input`. Inspect with `docker compose exec radio pactl list short sinks` and `docker compose exec radio pactl list short sources`. A listed device does not prove the GUI selected it; validate actual capture/visible response with the app.
 
+## Browser desktop access (noVNC)
+
+noVNC is installed in the base image but is **disabled by default**. It provides
+keyboard/mouse interaction with the same X11 desktop as native VNC; both can
+connect concurrently. It requires the existing VNC password file. Neither
+desktop protocol transports audio; the virtual audio devices remain available
+inside the container.
+
+Enable it with the optional Compose overlay (all host IPv4 interfaces by default):
+
+```sh
+docker compose -f compose.yaml -f compose.novnc.yaml up -d --build
+```
+
+Open `http://localhost:6080/vnc.html?autoconnect=1&resize=scale` on the host, or use the host LAN/VPN IP from another machine, and enter your
+VNC password. Close the browser to disconnect; the application keeps running.
+Use the same Compose files when stopping or recreating the service.
+
+To restrict access to NetBird only, set `NOVNC_BIND` to the host's actual NetBird IPv4
+address (see `ip -4 addr show wt0`) and optionally `NOVNC_PORT` in `.env`.
+Then recreate the service with the overlay. Connect to
+`http://<vpn-ip>:<port>/vnc.html?autoconnect=1&resize=scale` from an authorized
+VPN peer. The original native VNC port stays on host loopback.
+
+**Security:** websockify serves HTTP/WebSocket, not HTTPS, by default. The VNC
+password authenticates the session but has the classic eight-character limit;
+use the encrypted VPN or an SSH tunnel, with access restricted to trusted
+peers. The default 0.0.0.0 bind requires you to enforce access using host/network
+firewall rules or VPN policy. Do not forward either port from your router or
+publish 5900 to the network. For browser access outside the VPN, use an
+authenticated TLS reverse proxy instead. Set NOVNC_BIND=127.0.0.1 to restrict access to loopback; the
+container-side service listens on port 6080 only when enabled.
+
+### Generic GUI test containers
+
+Set `DESKTOP_ONLY=1` to skip receiver-map validation and the legacy tuning HUD; set `RECEIVER_VFO=0` to hide the new VFO as well.
+The Xvfb display, Openbox, PulseAudio, native VNC and optional noVNC remain
+available. No receiver session or stream is started by boot. This mode needs
+only an app command and a VNC password file, so it works for non-radio apps too.
+
+For a disposable test desktop (choose a unique name and unused host port):
+
+```sh
+docker run --rm -d --init --name gui-test --shm-size=256m \
+  -e DESKTOP_ONLY=1 -e NOVNC_ENABLED=1 \
+  -e WIDTH=1366 -e HEIGHT=768 \
+  -e APP_COMMAND='xterm -title GUI-test' \
+  -v "$PWD/config/vnc.pass:/config/vnc.pass:ro" \
+  -p 0.0.0.0:6081:6080 \
+  ghcr.io/tcarwash/radio-stream:base
+```
+
+Open `http://localhost:6081/vnc.html`, then stop with
+`docker stop gui-test`. To restrict access, replace 0.0.0.0 with the host VPN or loopback address. Substitute your derived application image for the base
+and override `APP_COMMAND` as needed; no native VNC port needs to be published.
+The default image command must run `/opt/radio/radio.py` for this facility.
+
+For agent-driven tests, keep the container isolated from host radio devices,
+credentials and unrelated application state. Use a disposable state directory
+or volume, and do not mount the Docker socket. Desktop tests may use
+`docker exec gui-test ...` for logs, application test commands, or X11 captures
+while an operator uses the browser.
+
+## Screen annotation
+
+The image includes two X11 annotation tools:
+
+- `gromit-mpx` draws over the desktop. Start it with `docker compose exec radio gromit-mpx`, then use its default hotkeys to toggle drawing and clear marks.
+- `flameshot gui` opens a screen capture selection with drawing, arrows, text, and blur tools. Start it with `docker compose exec radio flameshot gui`; it uses the container's `DISPLAY` and lets you save the annotated capture.
+
 ## Hamlib
 
 During an active WebSDR session, the browser bridge serves a Hamlib NET rigctl endpoint at `127.0.0.1:4532`. It reports the requested logical mode and page-local frequency state; it does not independently verify RF demodulation. With `mode_inverted: true`, Hamlib USB/LSB are mapped to the opposite WebSDR page mode and signed passband. No serial device or `rigctld` process is needed for this endpoint. Configure an application running in the container to use Hamlib model **NET rigctl (2)** at `127.0.0.1:4532`. Test from the container with `docker compose exec radio rigctl -m 2 -r 127.0.0.1:4532 f` (read Hz), `docker compose exec radio rigctl -m 2 -r 127.0.0.1:4532 F 14075000` (set 14.075 MHz in the default 20 m map), and `docker compose exec radio rigctl -m 2 -r 127.0.0.1:4532 M LSB 2400` (set mode/bandwidth). Control is available only while the WebSDR session is active, accepts USB/LSB/AM, and rejects frequencies outside the selected receiver's configured range. The endpoint is loopback-only and receive-only; it does not transmit.
 
 The installed Hamlib utilities can also control a physical radio separately. Pass through its device in `compose.yaml` (for example `devices: - /dev/ttyUSB0:/dev/ttyUSB0`) and add the host device's group ID under Compose `group_add` if needed; check with `stat -c '%g' /dev/ttyUSB0`. List model IDs with `docker compose exec radio rigctl -l`; direct access is `docker compose exec -it radio rigctl -m MODEL_ID -r /dev/ttyUSB0`. A separate physical-radio server can be started with `rigctld -m MODEL_ID -r /dev/ttyUSB0 -T 127.0.0.1 -t 4533`. No physical radio is assumed or started by default; keep the container unprivileged and do not publish Hamlib ports publicly.
 
-## YouTube
+## YouTube and Twitch
 
-Enable Live in [YouTube Studio](https://support.google.com/youtube/answer/2907883?hl=en) and create/schedule the event. First-time activation can take 24 hours. Put the stream key in `.env` (not the channel URL); recreate the container yourself when changing its environment. The session uses RTMPS and starts desktop video/audio only when a key/output is configured. Check Studio's preview, then click **Go live** unless auto-start is enabled; end the event in Studio as appropriate. This image does not create/publish/end YouTube events. See [encoder and auto-start/stop instructions](https://support.google.com/youtube/answer/9854503?hl=en).
+For YouTube, enable Live and set `STREAM_PROVIDER=youtube` and `YT_STREAM_KEY` in `.env`. For cron-created events, also configure a Google OAuth client and refresh token with the `https://www.googleapis.com/auth/youtube.force-ssl` scope and offline access, plus `YOUTUBE_STREAM_ID`. Enable the YouTube Data API v3 in the Google Cloud project. The OAuth account must own the channel. See Google's [OAuth offline-access flow](https://developers.google.com/identity/protocols/oauth2/web-server). These credentials are secrets; keep them in `.env` and recreate the container after changes.
+
+Create or select a reusable live stream in YouTube Studio, then get its ID with `docker compose exec radio python3 /opt/radio/youtube_live.py list-streams` and set `YOUTUBE_STREAM_ID`. Each `session.py --youtube-event` run creates a new unlisted event, binds it to that stream, starts the receiver early, and begins the encoder at the event's scheduled start (60-second lead by default). `--youtube-title` overrides the default frequency/mode title; use `--youtube-privacy public` if you want the event discoverable. Example:
+
+```sh
+docker compose exec -T -e RX_FREQ_KHZ=7074 -e RX_MODE=usb -e RX_BANDWIDTH_HZ=3000 radio python3 /opt/radio/session.py --minutes 20 --youtube-event --youtube-privacy unlisted
+```
+
+You can add `--youtube-event --youtube-privacy unlisted` to the cron command above to create one YouTube event for each run. `--youtube-start-lead-seconds` adjusts event lead time if receiver startup needs more preparation. Without `--youtube-event`, cron only sends the encoder feed and YouTube events must be created in Studio; auto-start/auto-stop should be enabled for encoder-controlled lifecycle. See [YouTube Live API broadcast lifecycle](https://developers.google.com/youtube/v3/live/life-of-a-broadcast) and [YouTube stream settings](https://support.google.com/youtube/answer/9854503?hl=en).
+
+For Twitch, set `STREAM_PROVIDER=twitch` and `TWITCH_STREAM_KEY` in `.env`. Twitch marks the channel live when the encoder connects and ends the broadcast when the encoder disconnects. The app uses Twitch's RTMPS ingest; the same cron command can start/stop it without Studio event setup. Keep stream keys private and recreate the container after changing `.env`.
 
 ## Verification
 
 ```sh
-/usr/bin/python3 -m unittest -v test_radio test_session test_tuning_status
+/usr/bin/python3 -m unittest -v test_radio test_session test_tuning_status test_youtube_live
 docker build -t radio-stream:websdr-test .
 /usr/bin/python3 tools/websdr/test_container.py radio-stream:websdr-test
+/usr/bin/python3 tools/test_novnc.py radio-stream:websdr-test
 ```
 
-The last command creates/removes a separate `--network none` container; it never recreates a consumer. Its loopback HTTP fixture checks Hamlib `rigctl` set/get frequency and mode mapping, generates PCM through the actual Chromium bridge, boots the generic app and PulseAudio, verifies local FLV audio/video and decoded volume, checks page-local tuning status, receiver/encoder cleanup and the surviving desktop. This proves the local pipeline and Hamlib-to-page control path, not public receiver availability, real RF sideband correctness, app-specific decoder success, physical-radio control, or YouTube ingest. `tools/websdr/test_bridge.js` is a shorter standalone browser/protocol/audio fixture test.
+The WebSDR smoke command creates/removes a separate `--network none` container; it never recreates a consumer. Its loopback HTTP fixture checks Hamlib `rigctl` set/get frequency and mode mapping, generates PCM through the actual Chromium bridge, boots the generic app and PulseAudio, verifies local FLV audio/video and decoded volume, checks page-local tuning status, receiver/encoder cleanup and the surviving desktop. This proves the local pipeline and Hamlib-to-page control path, not public receiver availability, real RF sideband correctness, app-specific decoder success, physical-radio control, or YouTube ingest. `tools/websdr/test_bridge.js` is a shorter standalone browser/protocol/audio fixture test.
+
+The noVNC smoke test uses isolated, disposable desktop containers. It checks that the browser service is off by default, loads the noVNC client, rejects an incorrect password, authenticates, and sends keyboard input through the real WebSocket/VNC path to an X11 application. No RF or public receiver is involved.
+
+## Shared streaming controls and global KiwiSDR rotation
+
+The base image now includes `/opt/stream.sh`, the common manual session CLI
+for derived desktop applications. The original `session.py` command remains
+available for existing workflows including scheduled YouTube events.
+
+```sh
+mkdir -p state recordings
+docker compose up -d --build
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 --minutes 20
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 --discover
+```
+
+Use `--mode usb|lsb|am`, `--bandwidth-hz 3000`, `--output /recordings/test.flv`,
+or `--audio-source pulse` for a local audio feed. `RECEIVER_VFO=1` enables
+the compact dark frequency/country/next-hop/countdown overlay even in
+desktop-only mode. `--stream-gain-db 8` (or STREAM_GAIN_DB) adjusts the
+encoder only, with a -2 dBFS peak limiter. The modem input is unchanged.
+
+The receiver directory is discovery metadata, not authorization. Generate a
+geographically diverse candidate configuration on the host (requires uv;
+the private venv uses timezonefinder 6.5.9):
+
+```sh
+./discover-kiwi.sh --rx-freq-khz 7110 --limit 48
+./discover-kiwi.sh --rx-freq-khz 7110 --region europe --limit 12
+```
+
+Review config/kiwi-approved.json against the operators' policies, verify
+country/timezone and permitted dwell/cooldown, then set approved=true and
+record permission. Explicit user selection is distinct from operator approval;
+operator_policy=denied always excludes the receiver. No receiver list with
+live approvals is distributed. The export preserves existing entries and
+defaults new entries to pending. Do not infer permission from an open API.
+
+```sh
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
+  --minutes 240 --receiver kiwi --rotate global --dwell-minutes 20
+```
+
+Local evening (20:30 center), receiver SNR and spare slots rank the pool.
+The encoder remains running across handoffs; one receiver at a time,
+at least two spare slots at discovery, no preemption, no reconnect or
+redirect, and no reuse within a session. Startup audio timeout is 15 s,
+stall timeout 12 s, and two consecutive failures quarantine the receiver
+in state/kiwi-health.json. A 307 redirect currently counts as failure;
+legitimate proxy redirects are not yet supported. Cooldowns persist in
+state/kiwi-history.json. Remove a receiver's health entry while idle to
+clear quarantine, retaining its cooldown. Quiet RF audio counts as audio;
+the ranking does not yet learn from Data2G decode activity.
+
+For Twitch automatic titles, authorize the shared helper with its device
+flow (use a public Twitch client ID and keep token storage private):
+`docker compose exec radio python3 /opt/radio/twitch_live.py --help`.
+Set STREAM_TITLE_PREFIX to the application name. The token path defaults
+to /state/twitch-oauth.json; use TWITCH_TOKEN_FILE to share one token file
+and lock across deployments. Never commit the token.
+
+See [derived desktop recipes](examples/README.md) for Ragtime, Radio Arcade
+and PixelQSO. The base contains the reusable runtime; application-specific
+source and build prerequisites stay in examples. The current live
+deployment need not be recreated to publish changes to this repository.
+
+During a rotation, the VFO's Skip button offers **Skip once**, **Skip &
+exclude**, or Cancel. Skip once advances immediately and retains cooldown;
+Skip & exclude also writes a persistent user exclusion in kiwi-health.json.
+Neither action increments failure counters. The request is tied to the
+displayed receiver visit so a late click cannot skip the next SDR.
+To restore an excluded receiver, remove its health entry while idle.

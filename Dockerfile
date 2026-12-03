@@ -7,9 +7,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     APPIMAGE_EXTRACT_AND_RUN=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates ffmpeg git openbox pulseaudio pulseaudio-utils \
+    ca-certificates ffmpeg flameshot git gromit-mpx openbox pulseaudio pulseaudio-utils \
     libegl1 libopengl0 python3 python3-numpy python3-png \
-    x11-utils x11vnc xterm xvfb \
+    x11-utils x11vnc xterm xvfb novnc websockify \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu already assigns UID 1000 to "ubuntu"; rename it to preserve the
@@ -46,8 +46,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends libhamlib-utils
 
 COPY radio.py /opt/radio/radio.py
 COPY session.py /opt/radio/session.py
+COPY youtube_live.py /opt/radio/youtube_live.py
 COPY tuning_status.py /opt/radio/tuning_status.py
+COPY twitch_live.py kiwi_director.py kiwi-once.py receiver_display.py broadcast_audio.py rotation_control.py stream_cli.py /opt/radio/
+COPY stream.sh /opt/stream.sh
+RUN chmod +x /opt/stream.sh && mkdir -p /state && chown radio:radio /state
 USER radio
 WORKDIR /opt/radio
-EXPOSE 5900
+EXPOSE 5900 6080
 CMD ["python3", "-u", "/opt/radio/radio.py"]

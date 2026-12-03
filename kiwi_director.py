@@ -1,0 +1,244 @@
+"""Opt-in, bounded Kiwi receiver rotation. Directory is discovery, not permission."""
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import time
+import uuid
+from rotation_control import consume_skip
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+from zoneinfo import ZoneInfo
+
+DIRECTORY = 'http://rx.linkfanel.net/kiwisdr_com.js'
+REGIONS = ('oceania','east-asia','south-asia','europe','africa-middle-east','south-america','north-america-east','north-america-west','other')
+
+def region(lat, lon):
+    if lat < 0 and lon >= 100 or lon < -170: return 'oceania'
+    if -170 <= lon < -100 and lat > 15: return 'north-america-west'
+    if -100 <= lon < -50 and lat > 15: return 'north-america-east'
+    if -100 <= lon < -30 and lat <= 15: return 'south-america'
+    if -25 <= lon < 45 and lat > 30: return 'europe'
+    if -25 <= lon < 60: return 'africa-middle-east'
+    if 60 <= lon < 100: return 'south-asia'
+    if 100 <= lon <= 180: return 'east-asia'
+    return 'other'
+
+def grid(lat, lon):
+    x=min(359.999999,max(0,lon+180)); y=min(179.999999,max(0,lat+90))
+    return chr(65+int(x//20))+chr(65+int(y//10))+str(int(x%20//2))+str(int(y%10))
+
+def directory():
+    with urlopen(DIRECTORY,timeout=12) as r:
+        if r.geturl()!=DIRECTORY: raise ValueError('unexpected directory redirect')
+        raw=r.read(4_000_001).decode('utf-8')
+    if len(raw)>4_000_000: raise ValueError('directory too large')
+    data=raw[raw.index('['):raw.rindex(']')+1]
+    return json.loads(re.sub(r',\s*\]$',']',data))
+
+def endpoint(url):
+    u=urlsplit(url)
+    if u.scheme!='http' or not u.hostname or u.username or u.password or u.path not in ('','/') or u.query or u.fragment:
+        raise ValueError('expected direct HTTP Kiwi address')
+    return u.hostname,u.port or 80
+
+def candidates(rows, frequency):
+    for r in rows:
+        try:
+            lat,lon=map(float,re.findall(r'-?\d+(?:\.\d+)?',r['gps']))
+            if not -90<=lat<=90 or not -180<=lon<=180: continue
+            lo,hi=map(float,r['bands'].split('-'))
+            users,max_users,api=map(int,(r['users'],r['users_max'],r['ext_api']))
+            if not (lo<=frequency*1000<=hi and r['status']=='active' and r['offline']=='no'
+                    and r['ant_connected']=='1' and api>0 and max_users-users>=2
+                    and int(r.get('preempt','0'))==0): continue
+            host,port=endpoint(r['url'])
+            snr=float(r['snr'].split(',')[-1])
+            if not math.isfinite(snr): continue
+            yield dict(id=r['id'],host=host,port=port,name=r['name'][:120],lat=lat,lon=lon,
+                       grid=grid(lat,lon),region=region(lat,lon),snr=snr,free=max_users-users,
+                       limits='Limits' in r.get('sdr_hw',''),min_khz=lo/1000,max_khz=hi/1000)
+        except (KeyError,ValueError,TypeError,AttributeError): continue
+
+def approved(path):
+    entries=json.loads(Path(path).read_text())
+    result={}
+    for x in entries:
+        if x.get('approved') is not True or x.get('operator_policy') == 'denied': continue
+        host,port=endpoint(x['url'])
+        if not x['country'].strip(): raise ValueError('enabled receiver requires country')
+        if not x.get('permission','').strip() and x.get('approval_source')!='user':
+            raise ValueError('receiver requires explicit user selection or permission reference')
+        ZoneInfo(x['timezone'])
+        dwell=int(x['max_session_minutes']); cooldown=int(x['cooldown_minutes'])
+        if not 1<=dwell<=120 or cooldown<1: raise ValueError('invalid approved receiver time limits')
+        key=(x['id'],host,port)
+        if key in result: raise ValueError('duplicate approved receiver')
+        result[key]=dict(country=x['country'],timezone=x['timezone'],max_session_minutes=dwell,cooldown_minutes=cooldown)
+    return result
+
+def local_hour(r,when):
+    if 'timezone' in r:
+        d=datetime.fromtimestamp(when,ZoneInfo(r['timezone']))
+        return d.hour+d.minute/60
+    return (when/3600+r['lon']/15)%24
+
+def score(r,when):
+    # Smooth prime-time heuristic centered at 20:30 local, not measured usage.
+    hour=local_hour(r,when)
+    distance=abs((hour-20.5+12)%24-12)
+    return 65*max(0,1-distance/9)+.6*max(-10,min(60,r['snr']))+min(r['free'],6)*2
+
+def ranked(rows, rules, frequency, when, used, history, restrict=None):
+    out=[]
+    for r in candidates(rows,frequency):
+        key=(r['id'],r['host'],r['port'])
+        if key not in rules or r['id'] in used or (restrict and r['region']!=restrict): continue
+        r.update(rules[key])
+        if when-history.get(r['id'],0)<60*r['cooldown_minutes']: continue
+        out.append(r)
+    return sorted(out,key=lambda r:(-score(r,when),r['id']))
+
+def atomic_json(path,data):
+    p=Path(path); p.parent.mkdir(parents=True,exist_ok=True)
+    tmp=p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data)); os.replace(tmp,p)
+
+def publish_grid(value=None, until=0):
+    p=Path('/run/radio/receiver-grid')
+    if value is None:
+        p.unlink(missing_ok=True)
+    else:
+        tmp=p.with_suffix('.tmp')
+        tmp.write_text(f'{value} {math.ceil(until)}\n')
+        os.replace(tmp,p)
+
+FAILURE_LIMIT=2
+STARTUP_TIMEOUT=15
+STALL_TIMEOUT=12
+
+def update_health(health, receiver_id, outcome):
+    entry=health.setdefault(receiver_id, {})
+    if outcome=='ok':
+        entry.update(consecutive_failures=0,last_success=time.time(),disabled=False)
+    elif outcome=='failed':
+        n=entry.get('consecutive_failures',0)+1
+        entry.update(consecutive_failures=n,last_failure=time.time(),disabled=n>=FAILURE_LIMIT)
+    return entry
+
+def available_rules(rules,health):
+    return {k:v for k,v in rules.items() if not health.get(k[0],{}).get('disabled') and not health.get(k[0],{}).get('excluded_by_user')}
+
+def audio_age(path):
+    try: return max(0,time.time()-path.stat().st_mtime)
+    except FileNotFoundError:return None
+
+def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
+    from radio import spawn, terminate
+    from tuning_status import write_status
+    rules=approved(rules_path)
+    if not rules: raise ValueError('No enabled KiwiSDRs configured. Use --discover to find candidates.')
+    try: history=json.loads(Path(history_path).read_text())
+    except FileNotFoundError: history={}
+    health_path=Path(history_path).with_name('kiwi-health.json')
+    try: health=json.loads(health_path.read_text())
+    except FileNotFoundError: health={}
+    heartbeat=Path('/run/radio/kiwi-audio-heartbeat')
+    used=set(); rows=directory(); deadline=time.monotonic()+minutes*60
+    any_audio=False
+    stop=False; encoder=rx=playback=None
+    def halt(*_):
+        nonlocal stop
+        stop=True
+    old={s:signal.signal(s,halt) for s in (signal.SIGINT,signal.SIGTERM)}
+    try:
+        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict)
+        if not pool: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
+        encoder=spawn(cfg.stream_command())
+        while not stop and time.monotonic()<deadline:
+            if encoder.poll() is not None: return False
+            pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict)
+            if not pool: print('Approved receiver pool exhausted; ending stream',flush=True); break
+            r=pool[0]; used.add(r['id'])
+            seconds=min(dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
+            end=time.monotonic()+seconds; jump=time.time()+seconds
+            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used,history,restrict)
+            next_r=nxt[0] if nxt and end<deadline-1 else None
+            visit=uuid.uuid4().hex
+            status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
+                        receiver=r['name'],country=r['country'],region=r['region'],grid=r['grid'],lat=r['lat'],lon=r['lon'],
+                        timezone=r['timezone'],jump_at=jump,started_at=time.time(),next_receiver=next_r['name'] if next_r else None,
+                        next_country=next_r['country'] if next_r else None,next_region=next_r['region'] if next_r else None,
+                        next_grid=next_r['grid'] if next_r else None)
+            write_status(status)
+            # Mark conservatively before opening: an interrupted/failed attempt also consumes cooldown.
+            history[r['id']]=jump; atomic_json(history_path,history)
+            low,high=cfg.passband
+            cmd=['python3',os.environ.get('KIWI_CLIENT_WRAPPER',str(Path(__file__).with_name('kiwi-once.py'))),'-s',r['host'],'-p',str(r['port']),'-u',os.environ.get('KIWI_LISTENER_NAME','radio-stream RX'),
+                 '-f',str(cfg.frequency),'-m',cfg.mode,'-L',str(low),'-H',str(high),'--nc','--nc-wav',
+                 '--connect-retries=1','--busy-retries=1','--socket-timeout=10','--tlimit='+str(max(1,math.ceil(seconds)))]
+            print('Listening:',r['name'],r['country'],'for',round(seconds),'seconds',flush=True)
+            heartbeat.unlink(missing_ok=True)
+            rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat)))
+            playback=spawn(['ffmpeg','-hide_banner','-nostdin','-loglevel','warning','-i','pipe:0','-ar','48000','-ac','1','-f','pulse','rx_audio'],stdin=rx.stdout)
+            rx.stdout.close()
+            failed=False; got_audio=False; encoder_failed=False; skipped=None
+            startup=time.monotonic()
+            while not stop and time.monotonic()<end:
+                if encoder.poll() is not None:
+                    encoder_failed=True; break
+                skipped=consume_skip(visit,r['id'])
+                if skipped:
+                    if skipped=='exclude':
+                        entry=health.setdefault(r['id'],{})
+                        entry.update(excluded_by_user=True,excluded_at=time.time())
+                        atomic_json(health_path,health)
+                    print(f"Manual {skipped}: {r['name']}; trying another receiver",flush=True)
+                    break
+                age=audio_age(heartbeat)
+                if age is not None and age<=STALL_TIMEOUT and not got_audio:
+                    got_audio=True; any_audio=True
+                    status['state']='kiwi_requested'; write_status(status)
+                    publish_grid(r['grid'],jump)
+                if rx.poll() is not None or playback.poll() is not None:
+                    if not got_audio or end-time.monotonic()>1: failed=True
+                    break
+                if (not got_audio and time.monotonic()-startup>=STARTUP_TIMEOUT) or (got_audio and (age is None or age>STALL_TIMEOUT)):
+                    failed=True; break
+                time.sleep(.2)
+            terminate(playback); terminate(rx); playback=rx=None
+            heartbeat.unlink(missing_ok=True)
+            publish_grid()
+            history[r['id']]=max(time.time(),history[r['id']]); atomic_json(history_path,history)
+            if encoder_failed: return False
+            if not stop and not skipped and (failed or got_audio):
+                entry=update_health(health,r['id'],'failed' if failed else 'ok')
+                atomic_json(health_path,health)
+                if failed:
+                    print(f"Receiver failed: {r['name']} ({entry['consecutive_failures']}/{FAILURE_LIMIT}); "+("auto-disabled" if entry['disabled'] else "cooldown")+"; trying another receiver",flush=True)
+            if stop or time.monotonic()>=deadline: break
+            write_status(dict(state='kiwi_handoff',frequency_khz=cfg.frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver']))
+            rows=directory()
+        return any_audio and not stop
+    finally:
+        for p in (playback,rx,encoder): terminate(p)
+        heartbeat.unlink(missing_ok=True)
+        publish_grid()
+        write_status({'state':'idle'})
+        for s,h in old.items(): signal.signal(s,h)
+
+def discover(frequency,restrict=None,limit=25):
+    rows=sorted((r for r in candidates(directory(),frequency) if not restrict or r['region']==restrict),
+                key=lambda r:-score(r,time.time()))
+    for r in rows[:limit]:
+        print(f"{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
+    print(f'{len(rows)} candidates; not permission to stream.')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser(); p.add_argument('--rx-freq-khz',type=float,required=True);p.add_argument('--region',choices=REGIONS);p.add_argument('--limit',type=int,default=25)
+    a=p.parse_args(); discover(a.rx_freq_khz,a.region,a.limit)

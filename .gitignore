@@ -6,3 +6,11 @@ state/
 __pycache__/
 *.pyc
 node_modules/
+
+# Generated receiver selection and runtime-only data
+config/kiwi-approved.json*
+.kiwi-geo-venv/
+ragtime-state/
+sources/
+*.flv
+*.log

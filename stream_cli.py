@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Run a bounded manual receiver/encoder session in the persistent desktop."""
+import argparse
+import os
+import sys
+import json
+import tempfile
+from pathlib import Path
+from radio import configure
+from session import session_lock, _run_locked
+from tuning_status import write_status
+from broadcast_audio import filtered_command
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--rx-freq-khz", type=float, default=os.environ.get("RX_FREQ_KHZ", "7110"))
+    p.add_argument("--minutes", type=int, default=20)
+    p.add_argument("--output", help="Local file or streaming URL; overrides provider")
+    p.add_argument("--audio-source", choices=("auto", "pulse"), default="auto",
+                   help="pulse uses an existing local feed, without connecting an SDR")
+    p.add_argument("--stream-gain-db", type=float, default=float(os.environ.get("STREAM_GAIN_DB","8")), help="Broadcast-only audio gain in dB (default 8); peak limiter always enabled")
+    p.add_argument("--mode", choices=("usb","lsb","am"), default=os.environ.get("RX_MODE","usb"))
+    p.add_argument("--bandwidth-hz",type=int, default=int(os.environ.get("RX_BANDWIDTH_HZ","3000")))
+    p.add_argument("--title", help="Override automatic Twitch title")
+    p.add_argument("--no-title-update", action="store_true")
+    p.add_argument("--receiver", choices=("configured","kiwi"), default="configured")
+    p.add_argument("--rotate", choices=("global",))
+    p.add_argument("--dwell-minutes", type=int, default=20)
+    p.add_argument("--region", choices=("oceania","east-asia","south-asia","europe","africa-middle-east","south-america","north-america-east","north-america-west","other"))
+    p.add_argument("--discover", action="store_true", help="List Kiwi directory candidates without connecting")
+    args = p.parse_args()
+    if not -20 <= args.stream_gain_db <= 18:
+        p.error("--stream-gain-db must be -20 to 18")
+    if args.discover:
+        from kiwi_director import discover
+        discover(args.rx_freq_khz,args.region)
+        return 0
+    rotating = args.rotate == "global" or args.receiver == "kiwi"
+    if not 1 <= args.dwell_minutes <= 120:
+        p.error("--dwell-minutes must be 1–120")
+    if rotating and args.audio_source != "auto":
+        p.error("Kiwi rotation requires --audio-source auto")
+    if args.minutes < 1:
+        p.error("--minutes must be positive")
+    env = os.environ
+    env.update(RX_FREQ_KHZ=str(args.rx_freq_khz), RX_MODE=args.mode, RX_BANDWIDTH_HZ=str(args.bandwidth_hz),
+               RECEIVERS_FILE=env.get("RECEIVERS_FILE","/config/receivers.json"), DISPLAY=":99",
+               PULSE_SERVER="unix:/run/radio/pulse/native")
+    if args.output:
+        env["STREAM_OUTPUT"] = args.output
+        for key in ("YT_STREAM_KEY", "TWITCH_STREAM_KEY", "STREAM_PROVIDER"):
+            env.pop(key, None)
+    try:
+        if rotating:
+            # configure() validates the common output settings. The director
+            # chooses approved endpoints itself, never this placeholder.
+            from kiwi_director import approved
+            rules = approved(env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json"))
+            if not rules:
+                raise ValueError("No enabled KiwiSDRs configured. Use --discover.")
+            with tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"map.json"
+                path.write_text(json.dumps([dict(type="kiwi",host="127.0.0.1",port=8073,min_khz=0,max_khz=30000,name="Global Kiwi director")]))
+                cfg=configure(dict(env,RECEIVERS_FILE=str(path)))
+        else:
+            cfg = configure(env)
+        if not cfg.stream_output:
+            raise ValueError("Configure a streaming key or specify --output")
+        original_stream_command=cfg.stream_command
+        cfg.stream_command=lambda: filtered_command(original_stream_command(), args.stream_gain_db)
+        source = args.audio_source
+        if source == "auto":
+            source = "websdr" if cfg.receiver.get("type") == "websdr" else "kiwi"
+        command = cfg.websdr_command() if source == "websdr" else None
+        with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")):
+            if cfg.stream_provider == "twitch" and not args.no_title_update:
+                from twitch_live import default_title, set_title, TwitchError
+                title = args.title or default_title(env.get("STREAM_TITLE_PREFIX","Radio"), cfg.frequency, cfg.mode)
+                token_file = Path(env.get("TWITCH_TOKEN_FILE", "/state/twitch-oauth.json"))
+                if token_file.is_file():
+                    try:
+                        set_title(token_file, title)
+                        print("Twitch title:", title, flush=True)
+                    except (TwitchError, ValueError, OSError, KeyError):
+                        print("Warning: Twitch title update failed; continuing with existing title", file=sys.stderr)
+                else:
+                    print("Warning: Twitch title authorization not configured; continuing with existing title", file=sys.stderr)
+            if rotating:
+                from kiwi_director import run
+                return 0 if run(cfg,args.minutes,args.dwell_minutes,env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json"),
+                                env.get("KIWI_HISTORY_FILE","/state/kiwi-history.json"),args.region) else 1
+            write_status({"state": "starting", "frequency_khz": cfg.frequency, "mode": cfg.mode, "passband_hz": cfg.passband,
+                          "receiver": cfg.receiver["name"]})
+            try:
+                return 0 if _run_locked(args.minutes, source, cfg, command) else 1
+            finally:
+                write_status({"state": "idle"})
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Session error: {exc}", file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

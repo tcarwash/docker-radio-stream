@@ -10,6 +10,12 @@ class SessionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.env_patch = patch.dict('os.environ', {
+            'SESSION_LOCK_FILE': str(Path(self.temp.name) / 'session.lock'),
+            'TUNING_STATUS_FILE': str(Path(self.temp.name) / 'status.json'),
+        })
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
 
     def test_retired_host_helper_fails_before_starting_containers(self):
         import os
@@ -80,6 +86,58 @@ class SessionTests(unittest.TestCase):
         cfg.receiver_command.assert_not_called()
         spawn.assert_called_once_with(['ffmpeg', 'stream'])
         terminate.assert_any_call(stream)
+
+    def test_youtube_api_event_is_created_and_waited_for_before_stream_start(self):
+        from datetime import datetime, timezone
+
+        cfg = Mock(stream_provider='youtube', frequency=7074, mode='usb')
+        event = {'id': 'broadcast-1', 'scheduled_start': datetime(2026, 10, 13, tzinfo=timezone.utc)}
+        lock = Path(self.temp.name) / 'event.lock'
+        with patch.dict('os.environ', {'SESSION_LOCK_FILE': str(lock)}), \
+             patch('session.configure', return_value=cfg), \
+             patch('session.create_youtube_event', return_value=event) as create_event, \
+             patch('session._run_locked', return_value=True) as run_locked:
+            self.assertTrue(session.run(5, youtube_event=True, youtube_title='Radio 7074 USB'))
+
+        create_event.assert_called_once_with(cfg, 5, 'Radio 7074 USB', 'unlisted', 60)
+        self.assertEqual(run_locked.call_args.args[:5],
+                         (5, 'websdr', cfg, cfg.websdr_command(), event['scheduled_start']))
+
+    def test_youtube_api_event_rejects_non_youtube_output(self):
+        cfg = Mock(stream_provider='twitch')
+        with patch('session.configure', return_value=cfg):
+            with self.assertRaisesRegex(ValueError, 'YouTube streaming'):
+                session.run(5, youtube_event=True)
+
+    def test_scheduled_youtube_wait_finishes_before_video_encoder_starts(self):
+        from datetime import datetime, timezone
+
+        cfg = Mock(receiver={'name': 'fixture'}, frequency=7074, mode='usb', passband=(0, 3000))
+        cfg.stream_command.return_value = ['ffmpeg', 'stream']
+        rx, playback, stream = Mock(stdout=Mock()), Mock(), Mock()
+        rx.poll.return_value = playback.poll.return_value = None
+        order = []
+        spawned = []
+
+        def spawn_in_order(command, **kwargs):
+            order.append(command[0])
+            spawned.append(command[0])
+            return [rx, playback, stream][len(spawned) - 1]
+
+        def record_wait(_when, *args, **kwargs):
+            order.append('wait')
+            return True
+
+        with patch('session.write_status'), \
+             patch('session.spawn', side_effect=spawn_in_order), \
+             patch('session.terminate'), \
+             patch('session.wait_until', side_effect=record_wait) as wait_until, \
+             patch('session.time.monotonic', side_effect=[0, 61]):
+            self.assertTrue(session._run_locked(
+                1, 'websdr', cfg, ['node', 'receiver'], datetime(2026, 10, 13, tzinfo=timezone.utc)))
+
+        self.assertEqual(order, ['node', 'ffmpeg', 'wait', 'ffmpeg'])
+        wait_until.assert_called_once()
 
 
 if __name__ == '__main__':

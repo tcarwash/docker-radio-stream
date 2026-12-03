@@ -1,0 +1,12 @@
+[
+  {
+    "approved": false,
+    "id": "DIRECTORY_ID",
+    "url": "http://receiver.example:8073",
+    "country": "Netherlands",
+    "timezone": "Europe/Amsterdam",
+    "permission": "Operator approval reference for unattended listening and rebroadcast",
+    "max_session_minutes": 20,
+    "cooldown_minutes": 120
+  }
+]

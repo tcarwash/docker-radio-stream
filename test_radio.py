@@ -98,6 +98,23 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(command[command.index('-tune') + 1], 'zerolatency')
         self.assertEqual(command[-1], self.env['STREAM_OUTPUT'])
 
+    def test_twitch_stream_uses_rtmps_destination(self):
+        cfg = radio.configure(dict(self.env, STREAM_PROVIDER='twitch', TWITCH_STREAM_KEY='live_key'))
+        self.assertEqual(cfg.stream_output, 'rtmps://live.twitch.tv:443/app/live_key')
+
+    def test_explicit_youtube_provider_requires_a_key(self):
+        with self.assertRaisesRegex(ValueError, 'YT_STREAM_KEY'):
+            radio.configure(dict(self.env, STREAM_PROVIDER='youtube'))
+
+    def test_rejects_multiple_streaming_keys(self):
+        with self.assertRaisesRegex(ValueError, 'only one'):
+            radio.configure(dict(self.env, YT_STREAM_KEY='youtube_key',
+                                 STREAM_PROVIDER='twitch', TWITCH_STREAM_KEY='twitch_key'))
+
+    def test_rejects_unknown_stream_provider(self):
+        with self.assertRaisesRegex(ValueError, 'STREAM_PROVIDER'):
+            radio.configure(dict(self.env, STREAM_PROVIDER='other'))
+
     def test_app_command_is_argv_not_shell(self):
         self.env['APP_COMMAND'] = 'xterm -e "echo hello; touch /bad"'
         self.assertEqual(radio.configure(self.env).app_command,
@@ -108,6 +125,25 @@ class RadioTests(unittest.TestCase):
         self.env['YT_STREAM_KEY'] = 'secret'
         with self.assertRaises(ValueError):
             radio.configure(self.env)
+
+    def test_novnc_is_opt_in_and_proxies_authenticated_vnc(self):
+        self.assertIsNone(radio.novnc_command({}))
+        self.assertIsNone(radio.novnc_command({'NOVNC_ENABLED': 'false'}))
+        self.assertEqual(radio.novnc_command({'NOVNC_ENABLED': '1'}),
+                         ['websockify', '--web', '/usr/share/novnc',
+                          '0.0.0.0:6080', '127.0.0.1:5900'])
+        with self.assertRaisesRegex(ValueError, 'NOVNC_ENABLED'):
+            radio.novnc_command({'NOVNC_ENABLED': 'maybe'})
+
+    def test_desktop_only_config_requires_no_receiver_map(self):
+        cfg = radio.configure_desktop({'APP_COMMAND': 'xterm -title "GUI test"',
+                                       'WIDTH': '1366', 'HEIGHT': '768'})
+        self.assertEqual(cfg.app_command, ['xterm', '-title', 'GUI test'])
+        self.assertEqual((cfg.width, cfg.height), (1366, 768))
+        self.assertTrue(radio.env_flag({'DESKTOP_ONLY': 'true'}, 'DESKTOP_ONLY'))
+        self.assertFalse(radio.env_flag({}, 'DESKTOP_ONLY'))
+        with self.assertRaisesRegex(ValueError, 'WIDTH'):
+            radio.configure_desktop({'WIDTH': '0'})
 
     def test_vnc_requires_password_file(self):
         self.env['VNC_PASSWORD_FILE'] = str(Path(self.tmp.name) / 'missing')
