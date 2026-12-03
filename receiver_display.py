@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import os
 import tempfile
 from rotation_control import request_skip, request_override
-from narration import RX_SOURCE,MIC_SOURCE,muted,mute
+from narration import RX_SOURCE,MIC_SOURCE,muted as source_muted,mute
 from pathlib import Path
 
 DEFAULT_STATUS_PATH = '/run/radio/tuning-status.json'
@@ -272,7 +272,7 @@ def main():
                 m.add_command(label=current["control_error"],state="disabled")
         m.add_separator()
         for source,label in ((RX_SOURCE,"Receiver audio"),(MIC_SOURCE,"Microphone")):
-            state=muted(source)
+            state=source_muted(source)
             def toggle(s=source,v=state):
                 try:mute(s,not v)
                 except Exception as exc:
@@ -283,7 +283,7 @@ def main():
         finally:m.grab_release()
     audio_state={RX_SOURCE:None,MIC_SOURCE:None}
     def refresh_audio():
-        for source in audio_state:audio_state[source]=muted(source)
+        for source in audio_state:audio_state[source]=source_muted(source)
         root.after(2000,refresh_audio)
     def paint(m):
         c.delete("all")
