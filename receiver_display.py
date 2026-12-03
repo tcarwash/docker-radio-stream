@@ -91,8 +91,10 @@ def display_model(status, now=None):
     active=state in ("kiwi_requested","page_state","confirmed","commanded")
     connecting=state in ("starting","requested","kiwi_connecting")
     switching=state=="kiwi_handoff"
+    waiting=state=="kiwi_waiting"
     external=state=="external"
-    if switching: phase,accent="SWITCHING","#e7b85f"
+    if waiting: phase,accent="WAITING","#e7b85f"
+    elif switching: phase,accent="SWITCHING","#e7b85f"
     elif connecting: phase,accent="CONNECTING","#e7b85f"
     elif active: phase,accent="LISTENING","#7ce4ba"
     elif external: phase,accent="EXTERNAL AUDIO","#7ce4ba"
@@ -119,7 +121,20 @@ def display_model(status, now=None):
     left=max(0,int(end-now+0.999)) if end else 0
     frac=max(0,min(1,left/max(1,end-start))) if end and start else 0
     footer=next_label or ("Session ends" if end else "Waiting for receiver" if switching else "Manual tuning" if active or connecting else "—")
-    return dict(phase=phase,accent=accent,header="GLOBAL RX" if global_rx else "RECEIVER VFO",
+    def hours(seconds):
+        minutes=max(0,int(seconds)//60)
+        return f"{minutes//60:02d}:{minutes%60:02d}"
+    broadcast=""
+    bstate=status.get("broadcast_state")
+    if bstate=="live" and status.get("broadcast_started_at") is not None:
+        broadcast="LIVE "+hours(now-status["broadcast_started_at"])
+        if status.get("broadcast_rollover_at") is not None:
+            broadcast+="  ·  rollover "+hours(status["broadcast_rollover_at"]-now)
+    elif bstate in ("rollover","reconnecting"):
+        left_b=max(0,int((status.get("broadcast_resume_at") or now)-now+0.999))
+        broadcast=f"STREAM {bstate.upper()}  ·  {left_b//60:02d}:{left_b%60:02d}"
+    elif bstate=="waiting":broadcast="STREAM PAUSED · waiting for SDR"
+    return dict(broadcast=broadcast,phase=phase,accent=accent,header="GLOBAL RX" if global_rx else "RECEIVER VFO",
         region=REGIONS.get(status.get("region"),""),frequency=freq,mode=mode,bw=bw,
         location=location,receiver=receiver,next=footer,countdown=f"{left//60:02d}:{left%60:02d}" if end else "—:—",
         fraction=frac, next_caption="NEXT RECEIVER · PLANNED" if nxt else "SESSION",
@@ -195,13 +210,14 @@ def main():
         txt(16,34,m["frequency"],"freq")
         txt(18,83,"  ·  ".join(x for x in (m["mode"],m["bw"]) if x),"label",muted)
         c.create_line(326,40,326,105,fill=line)
+        if m["broadcast"]:txt(18,101,m["broadcast"],"tiny",m["footer_color"],max_width=300)
         txt(342,38,m["location"],"label",fg,max_width=width-356)
         txt(342,63,m["receiver"],"small",muted,max_width=width-356)
         # Long receiver names are clipped with an ellipsis.
-        c.create_rectangle(14,112,width-14,height-12,fill=panel,outline="")
-        txt(25,118,m["next_caption"],"tiny",muted)
-        txt(25,136,m["next"],"label",fg,max_width=440)
-        txt(width-25,120,m["countdown"],"clock",m["footer_color"],anchor="ne")
+        c.create_rectangle(14,120,width-14,height-12,fill=panel,outline="")
+        txt(25,123,m["next_caption"],"tiny",muted)
+        txt(25,140,m["next"],"label",fg,max_width=440)
+        txt(width-25,125,m["countdown"],"clock",m["footer_color"],anchor="ne")
         if m["can_skip"]:
             c.create_rectangle(551,82,635,104,fill=panel,outline=line,tags="skip")
             c.create_text(593,93,text="Skipping…" if pending_visit==current.get("visit") else "Skip  ›",font=fonts["tiny"],fill=m["accent"],tags="skip")

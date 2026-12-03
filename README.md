@@ -237,3 +237,35 @@ Skip & exclude also writes a persistent user exclusion in kiwi-health.json.
 Neither action increments failure counters. The request is tied to the
 displayed receiver visit so a late click cannot skip the next SDR.
 To restore an excluded receiver, remove its health entry while idle.
+
+### Continuous Twitch rotation and broadcast rollover
+
+```sh
+docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
+  --receiver kiwi --rotate global --dwell-minutes 20 \
+  --continuous --rollover-hours 24 --offline-seconds 120
+```
+
+Continuous rotation reuses a receiver only after its configured cooldown;
+bounded sessions still use each receiver at most once. The director
+refreshes the directory and waits with the encoder offline if there are
+no eligible receivers. Existing persistent failure counters and explicit
+exclusions still apply. Check operator permission and limits before
+continuous operation; a cooldown alone does not establish permission.
+Continuous mode currently requires Twitch, and is mutually exclusive
+with --minutes and local output recording.
+
+The Twitch encoder rolls over at 24 hours by default (configurable 1–46
+hours). A handoff within five minutes before the deadline may trigger
+an early rollover; otherwise the receiver can continue during the
+encoder's independent stop/start. The offline gap defaults to 120 s
+(configurable 30–600 s). The title is refreshed before each encoder launch.
+Encoder crashes get up to three retries with 5/10/20-second backoff;
+60 seconds of stable operation resets the retry budget. Receiver
+failures, skips, exclusions, and encoder failures remain distinct.
+The VFO shows encoder uptime and rollover countdown or offline status.
+Encoder-running status is local, not independent Twitch API verification.
+
+This mode is opt-in and stays attached to the manually launched director.
+Container or host restarts do not automatically launch a new continuous
+session. Normal desktop launch remains idle.

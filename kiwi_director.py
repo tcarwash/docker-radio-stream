@@ -9,6 +9,7 @@ import subprocess
 import time
 import uuid
 from rotation_control import consume_skip
+from broadcast_lifecycle import EncoderLifecycle
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -138,7 +139,7 @@ def audio_age(path):
     try: return max(0,time.time()-path.stat().st_mtime)
     except FileNotFoundError:return None
 
-def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
+def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None):
     from radio import spawn, terminate
     from tuning_status import write_status
     rules=approved(rules_path)
@@ -149,25 +150,54 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
     try: health=json.loads(health_path.read_text())
     except FileNotFoundError: health={}
     heartbeat=Path('/run/radio/kiwi-audio-heartbeat')
-    used=set(); rows=directory(); deadline=time.monotonic()+minutes*60
+    used=set()
+    try: rows=directory()
+    except (OSError,ValueError):
+        if not continuous: raise
+        rows=[]
+    deadline=float('inf') if continuous else time.monotonic()+minutes*60
+    rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
+    lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
+    def publish(status):
+        write_status(dict(status,**lifecycle.status()) if rolling else status)
     any_audio=False
-    stop=False; encoder=rx=playback=None
+    stop=False; rx=playback=None
     def halt(*_):
         nonlocal stop
         stop=True
     old={s:signal.signal(s,halt) for s in (signal.SIGINT,signal.SIGTERM)}
     try:
         pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict)
-        if not pool: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
-        encoder=spawn(cfg.stream_command())
+        if not pool and not continuous: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
         while not stop and time.monotonic()<deadline:
-            if encoder.poll() is not None: return False
-            pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict)
-            if not pool: print('Approved receiver pool exhausted; ending stream',flush=True); break
-            r=pool[0]; used.add(r['id'])
+            # In continuous mode, the persisted cooldown is the reuse gate.
+            # Bounded sessions retain the original one-visit-per-ID rule.
+            if continuous: rules=approved(rules_path)
+            eligible_rules=available_rules(rules,health)
+            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict)
+            if not pool:
+                if not continuous:
+                    print('Approved receiver pool exhausted; ending stream',flush=True); break
+                if not lifecycle.tick(eligible=False):
+                    print(lifecycle.error,flush=True); return False
+                publish(dict(state='kiwi_waiting',frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband))
+                print('No eligible receiver; waiting 60 seconds before directory refresh',flush=True)
+                wake=time.monotonic()+60
+                while not stop and time.monotonic()<wake:
+                    time.sleep(min(1,max(0,wake-time.monotonic())))
+                if stop: break
+                try: rows=directory()
+                except (OSError,ValueError) as exc:
+                    print('Directory refresh unavailable; waiting for next poll',flush=True)
+                    rows=[]
+                continue
+            if not lifecycle.tick(handoff=True):
+                print(lifecycle.error,flush=True); return False
+            r=pool[0]
+            if not continuous: used.add(r['id'])
             seconds=min(dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
-            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used,history,restrict)
+            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict)
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
             status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
@@ -175,7 +205,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
                         timezone=r['timezone'],jump_at=jump,started_at=time.time(),next_receiver=next_r['name'] if next_r else None,
                         next_country=next_r['country'] if next_r else None,next_region=next_r['region'] if next_r else None,
                         next_grid=next_r['grid'] if next_r else None)
-            write_status(status)
+            publish(status)
             # Mark conservatively before opening: an interrupted/failed attempt also consumes cooldown.
             history[r['id']]=jump; atomic_json(history_path,history)
             low,high=cfg.passband
@@ -190,8 +220,12 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
             failed=False; got_audio=False; encoder_failed=False; skipped=None
             startup=time.monotonic()
             while not stop and time.monotonic()<end:
-                if encoder.poll() is not None:
+                before=(lifecycle.process,lifecycle.reason)
+                if not lifecycle.tick():
+                    print(lifecycle.error,flush=True)
                     encoder_failed=True; break
+                if before!=(lifecycle.process,lifecycle.reason):
+                    publish(status)
                 skipped=consume_skip(visit,r['id'])
                 if skipped:
                     if skipped=='exclude':
@@ -203,7 +237,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
                 age=audio_age(heartbeat)
                 if age is not None and age<=STALL_TIMEOUT and not got_audio:
                     got_audio=True; any_audio=True
-                    status['state']='kiwi_requested'; write_status(status)
+                    status['state']='kiwi_requested'; publish(status)
                     publish_grid(r['grid'],jump)
                 if rx.poll() is not None or playback.poll() is not None:
                     if not got_audio or end-time.monotonic()>1: failed=True
@@ -222,11 +256,15 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None):
                 if failed:
                     print(f"Receiver failed: {r['name']} ({entry['consecutive_failures']}/{FAILURE_LIMIT}); "+("auto-disabled" if entry['disabled'] else "cooldown")+"; trying another receiver",flush=True)
             if stop or time.monotonic()>=deadline: break
-            write_status(dict(state='kiwi_handoff',frequency_khz=cfg.frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver']))
-            rows=directory()
+            publish(dict(state='kiwi_handoff',frequency_khz=cfg.frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver']))
+            try: rows=directory()
+            except (OSError,ValueError):
+                if not continuous: raise
+                rows=[]
         return any_audio and not stop
     finally:
-        for p in (playback,rx,encoder): terminate(p)
+        for p in (playback,rx): terminate(p)
+        lifecycle.stop()
         heartbeat.unlink(missing_ok=True)
         publish_grid()
         write_status({'state':'idle'})

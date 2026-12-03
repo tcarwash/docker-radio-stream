@@ -14,7 +14,10 @@ from broadcast_audio import filtered_command
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rx-freq-khz", type=float, default=os.environ.get("RX_FREQ_KHZ", "7110"))
-    p.add_argument("--minutes", type=int, default=20)
+    p.add_argument("--minutes", type=int, default=None)
+    p.add_argument("--continuous", action="store_true", help="Run Twitch Kiwi rotation until stopped")
+    p.add_argument("--rollover-hours", type=float, default=24, help="Twitch encoder rollover interval (1–46 hours)")
+    p.add_argument("--offline-seconds", type=int, default=120, help="Offline gap between planned broadcasts (30–600 seconds)")
     p.add_argument("--output", help="Local file or streaming URL; overrides provider")
     p.add_argument("--audio-source", choices=("auto", "pulse"), default="auto",
                    help="pulse uses an existing local feed, without connecting an SDR")
@@ -40,6 +43,13 @@ def main():
         p.error("--dwell-minutes must be 1–120")
     if rotating and args.audio_source != "auto":
         p.error("Kiwi rotation requires --audio-source auto")
+    if args.continuous and (not rotating or args.minutes is not None):
+        p.error("--continuous requires Kiwi rotation and cannot be combined with --minutes")
+    if not 1 <= args.rollover_hours <= 46:
+        p.error("--rollover-hours must be 1–46")
+    if not 30 <= args.offline_seconds <= 600:
+        p.error("--offline-seconds must be 30–600")
+    args.minutes = 20 if args.minutes is None else args.minutes
     if args.minutes < 1:
         p.error("--minutes must be positive")
     env = os.environ
@@ -64,6 +74,8 @@ def main():
                 cfg=configure(dict(env,RECEIVERS_FILE=str(path)))
         else:
             cfg = configure(env)
+        if args.continuous and cfg.stream_provider != "twitch":
+            raise ValueError("--continuous currently requires Twitch streaming (not a local output file)")
         if not cfg.stream_output:
             raise ValueError("Configure a streaming key or specify --output")
         original_stream_command=cfg.stream_command
@@ -73,7 +85,8 @@ def main():
             source = "websdr" if cfg.receiver.get("type") == "websdr" else "kiwi"
         command = cfg.websdr_command() if source == "websdr" else None
         with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")):
-            if cfg.stream_provider == "twitch" and not args.no_title_update:
+            def refresh_title():
+                if cfg.stream_provider != "twitch" or args.no_title_update: return
                 from twitch_live import default_title, set_title, TwitchError
                 title = args.title or default_title(env.get("STREAM_TITLE_PREFIX","Radio"), cfg.frequency, cfg.mode)
                 token_file = Path(env.get("TWITCH_TOKEN_FILE", "/state/twitch-oauth.json"))
@@ -88,7 +101,10 @@ def main():
             if rotating:
                 from kiwi_director import run
                 return 0 if run(cfg,args.minutes,args.dwell_minutes,env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json"),
-                                env.get("KIWI_HISTORY_FILE","/state/kiwi-history.json"),args.region) else 1
+                                env.get("KIWI_HISTORY_FILE","/state/kiwi-history.json"),args.region,
+                                continuous=args.continuous,rollover_hours=args.rollover_hours,
+                                offline_seconds=args.offline_seconds,refresh_title=refresh_title) else 1
+            refresh_title()
             write_status({"state": "starting", "frequency_khz": cfg.frequency, "mode": cfg.mode, "passband_hz": cfg.passband,
                           "receiver": cfg.receiver["name"]})
             try:
