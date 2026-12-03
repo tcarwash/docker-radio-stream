@@ -2,6 +2,7 @@
 import sys
 import os
 import time
+import json
 from pathlib import Path
 sys.path.insert(0,'/opt/kiwiclient')
 import kiwirecorder
@@ -16,6 +17,17 @@ def once(self):
         self._recorder.open()
         while self._do_run():
             self._recorder.run()
+            path=os.environ.get('KIWI_TUNE_FILE')
+            if path and getattr(self._recorder,'_last_heartbeat',0):
+                request=Path(path)
+                try:data=json.loads(request.read_text())
+                except (OSError,ValueError):continue
+                request.unlink(missing_ok=True)
+                self._recorder.set_mod(data['mode'],int(data['low']),int(data['high']),float(data['frequency_khz']))
+                ack=request.with_suffix('.ack')
+                tmp=ack.with_suffix('.ack.tmp')
+                tmp.write_text(json.dumps({'frequency_khz':data['frequency_khz']}))
+                os.replace(tmp,ack)
     except Exception as e:
         print('Kiwi session ended:',type(e).__name__,file=sys.stderr)
     finally:

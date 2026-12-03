@@ -382,3 +382,37 @@ Control menu when ready, mute it before ending narration, and Ctrl+C
 to stop the local capture. A disconnected feed is silent; mute remains
 under the director's control until the next session. Do not expose
 VNC or Docker access to untrusted clients.
+
+### Session profiles and frequency control
+
+Pass a YAML file with --config (a path visible inside the container):
+
+```sh
+docker compose exec radio /opt/stream.sh --config /config/session.example.yaml
+```
+
+Copy and edit config/session.example.yaml for your own preferences.
+All frequencies are in kHz. Regional overrides in
+regional_frequencies_khz replace rx_freq_khz when selecting a receiver
+in that region; unspecified regions use the default. The example
+frequencies are illustrative, not confirmed on-air activity. Mode and
+bandwidth remain session-wide. Receiver eligibility is checked against
+the actual selected frequency, and the VFO includes the next frequency.
+Ordinary command-line options override matching YAML fields; regional
+frequency overrides remain in effect unless removed from the profile.
+Profiles are read at session start. The profile does not replace the
+receiver approval configuration or store credentials.
+
+During a Kiwi session, Control > Change frequency retunes the existing
+receiver without reopening its connection or resetting its time limit.
+The manual frequency persists across handoffs until Restore automatic
+frequency or Return to auto. The first restores regional frequency
+rules while retaining geographic overrides; the second clears both.
+Frequency changes are constrained by advertised receiver coverage.
+The VFO changes its displayed frequency after the client has sent
+the retune command; this is a command acknowledgement, not RF readback.
+If no acknowledgement arrives within 10 seconds the current visit ends
+rather than continuing with an unknown frequency. The current Twitch
+title is not refreshed on each retune; it is updated at the normal
+broadcast start/rollover. The Control popup can be dismissed by Escape,
+outside click, or Close menu.

@@ -16,6 +16,7 @@ from contextlib import nullcontext
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config",help="YAML session profile inside container")
     p.add_argument("--rx-freq-khz", type=float, default=os.environ.get("RX_FREQ_KHZ", "7110"))
     p.add_argument("--minutes", type=int, default=None)
     p.add_argument("--continuous", action="store_true", help="Run Twitch Kiwi reception until stopped")
@@ -40,7 +41,18 @@ def main():
     p.add_argument("--region", choices=REGIONS, action="append", help="Restrict to region; repeat to select several")
     p.add_argument("--activity-recordings",default=os.environ.get("KIWI_ACTIVITY_RECORDINGS"),help="Data2G native recorder root (detected burst statistics)")
     p.add_argument("--discover", action="store_true", help="List Kiwi directory candidates without connecting")
-    args = p.parse_args()
+    from session_profile import load_profile,merge_tokens
+    pre=argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config")
+    initial,rest=pre.parse_known_args()
+    regional={}
+    if initial.config:
+        try:defaults,regional=load_profile(initial.config,REGIONS)
+        except (ValueError,ImportError) as exc:p.error(str(exc))
+        args=p.parse_args(merge_tokens(defaults,rest))
+    else:args=p.parse_args()
+    if regional and not (args.rotate or args.receiver=="kiwi" or args.target_grid):
+        p.error("Regional frequencies require Kiwi director mode")
     if not -20 <= args.stream_gain_db <= 18:
         p.error("--stream-gain-db must be -20 to 18")
     if args.target_grid:
@@ -52,7 +64,7 @@ def main():
         p.error("--max-distance-km requires --target-grid and must be positive, at most 20016")
     if args.discover:
         from kiwi_director import discover
-        discover(args.rx_freq_khz,args.region,target_grid=args.target_grid,max_distance=args.max_distance_km)
+        discover(args.rx_freq_khz,args.region,target_grid=args.target_grid,max_distance=args.max_distance_km,regional=regional)
         return 0
     rotating = args.rotate is not None or args.receiver == "kiwi" or args.target_grid is not None
     if args.rotate=="regional" and not args.region:p.error("--rotate regional requires --region")
@@ -122,7 +134,7 @@ def main():
                                 continuous=args.continuous,rollover_hours=args.rollover_hours,
                                 offline_seconds=args.offline_seconds,refresh_title=refresh_title,
                                 strategy=args.rotate or "global",activity_root=args.activity_recordings,
-                                target_grid=args.target_grid,max_distance=args.max_distance_km) else 1
+                                target_grid=args.target_grid,max_distance=args.max_distance_km,regional_frequencies=regional) else 1
             refresh_title()
             write_status({"state": "starting", "frequency_khz": cfg.frequency, "mode": cfg.mode, "passband_hz": cfg.passband,
                           "receiver": cfg.receiver["name"]})

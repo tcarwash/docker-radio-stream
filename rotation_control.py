@@ -36,7 +36,7 @@ def consume_skip(visit, receiver, path=CONTROL_PATH):
 
 DIRECTOR_PATH='/run/radio/kiwi-override.json'
 def request_override(session, action, value='', path=DIRECTOR_PATH):
-    if not session or action not in ('auto','receiver','grid','country'):
+    if not session or action not in ('auto','receiver','grid','country','frequency','auto-frequency'):
         raise ValueError('Invalid director control')
     p=Path(path)
     fd,tmp=tempfile.mkstemp(prefix='.kiwi-override-',dir=p.parent)
@@ -53,7 +53,7 @@ def consume_override(session,path=DIRECTOR_PATH):
     except FileNotFoundError:return None
     try:
         data=json.loads(claimed.read_text())
-        if data.get('session')==session and data.get('action') in ('auto','receiver','grid','country') and isinstance(data.get('value'),str):
+        if data.get('session')==session and data.get('action') in ('auto','receiver','grid','country','frequency','auto-frequency') and isinstance(data.get('value'),str):
             return data['action'],data['value']
     except (ValueError,OSError,AttributeError):pass
     finally:claimed.unlink(missing_ok=True)

@@ -12,6 +12,7 @@ import hashlib
 from receiver_activity import cursor, detected_since, observe, rank_value
 from rotation_control import consume_skip, consume_override
 from broadcast_lifecycle import EncoderLifecycle
+from session_profile import frequency as validate_frequency
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -73,14 +74,15 @@ def endpoint(url):
         raise ValueError('expected direct HTTP Kiwi address')
     return u.hostname,u.port or 80
 
-def candidates(rows, frequency):
+def candidates(rows, frequency, regional=None):
     for r in rows:
         try:
             lat,lon=map(float,re.findall(r'-?\d+(?:\.\d+)?',r['gps']))
             if not -90<=lat<=90 or not -180<=lon<=180: continue
             lo,hi=map(float,r['bands'].split('-'))
+            tuned=(regional or {}).get(region(lat,lon),frequency)
             users,max_users,api=map(int,(r['users'],r['users_max'],r['ext_api']))
-            if not (lo<=frequency*1000<=hi and r['status']=='active' and r['offline']=='no'
+            if not (lo<=tuned*1000<=hi and r['status']=='active' and r['offline']=='no'
                     and r['ant_connected']=='1' and api>0 and max_users-users>=2
                     and int(r.get('preempt','0'))==0): continue
             host,port=endpoint(r['url'])
@@ -88,7 +90,7 @@ def candidates(rows, frequency):
             if not math.isfinite(snr): continue
             yield dict(id=r['id'],host=host,port=port,name=r['name'][:120],lat=lat,lon=lon,
                        grid=grid(lat,lon),region=region(lat,lon),snr=snr,free=max_users-users,
-                       limits='Limits' in r.get('sdr_hw',''),min_khz=lo/1000,max_khz=hi/1000)
+                       limits='Limits' in r.get('sdr_hw',''),min_khz=lo/1000,max_khz=hi/1000,frequency_khz=tuned)
         except (KeyError,ValueError,TypeError,AttributeError): continue
 
 def approved(path):
@@ -143,9 +145,9 @@ STRATEGIES=('global','regional','round-robin','snr','activity','random')
 def region_match(r,restrict):
     return not restrict or r['region'] in ([restrict] if isinstance(restrict,str) else restrict)
 
-def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None, *, strategy="global", activity=None, seed="", target=None, max_distance=None):
+def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None, *, strategy="global", activity=None, seed="", target=None, max_distance=None, regional=None):
     out=[]
-    for r in candidates(rows,frequency):
+    for r in candidates(rows,frequency,regional):
         key=(r['id'],r['host'],r['port'])
         if key not in rules or r['id'] in used or not region_match(r,restrict): continue
         r.update(rules[key])
@@ -167,7 +169,7 @@ def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=
         order=lambda r:hashlib.sha256(f"{seed}|{r['id']}".encode()).digest()
     elif strategy=='activity':
         if activity:
-            order=lambda r:(-rank_value(activity,r['id'],frequency,local_hour(r,when)),-score(r,when,previous),r['id'])
+            order=lambda r:(-rank_value(activity,r['id'],r['frequency_khz'],local_hour(r,when)),-score(r,when,previous),r['id'])
         else:
             order=lambda r:(-score(r,when,previous),r['id'])
     else:
@@ -208,7 +210,7 @@ def audio_age(path):
     try: return max(0,time.time()-path.stat().st_mtime)
     except FileNotFoundError:return None
 
-def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None, strategy="global", activity_root=None, target_grid=None, max_distance=None):
+def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continuous=False, rollover_hours=24, offline_seconds=120, refresh_title=None, strategy="global", activity_root=None, target_grid=None, max_distance=None, regional_frequencies=None):
     from radio import spawn, terminate
     from tuning_status import write_status
     rules=approved(rules_path)
@@ -220,6 +222,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     except FileNotFoundError: health={}
     target=grid_center(target_grid) if target_grid else None
     override=None
+    manual_frequency=None
+    regional_frequencies=regional_frequencies or {}
     control_session=uuid.uuid4().hex
     control_error=''
     if strategy=='regional' and not restrict:raise ValueError('Regional rotation requires at least one --region')
@@ -236,6 +240,8 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     deadline=float('inf') if continuous else time.monotonic()+minutes*60
     rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
     lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
+    def tuned_frequency(r):
+        return manual_frequency if manual_frequency is not None else regional_frequencies.get(r['region'],cfg.frequency)
     def selection(when, used_ids, prior, seed_value, rules_now):
         ids=used_ids
         active_target=target
@@ -249,23 +255,31 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             ids=set()
             if action=='receiver':rules_now={k:v for k,v in rules_now.items() if k[0]==value}
             if action=='country':rules_now={k:v for k,v in rules_now.items() if v['country'].casefold()==value.casefold()}
-        return ranked(rows,rules_now,cfg.frequency,when,ids,history,active_restrict,prior,strategy=strategy,activity=activity,seed=seed_value,target=active_target,max_distance=radius)
+        return ranked(rows,rules_now,manual_frequency if manual_frequency is not None else cfg.frequency,when,ids,history,active_restrict,prior,strategy=strategy,activity=activity,seed=seed_value,target=active_target,max_distance=radius,regional=regional_frequencies if manual_frequency is None else None)
     def publish(status):
         selected=override[1] if override else None
         grid_label=selected if override and override[0]=='grid' else target_grid if not override else None
         # Include all eligible approved choices, regardless of the automatic region restriction.
-        choices=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),set(),history)
+        choices=ranked(rows,available_rules(rules,health),manual_frequency if manual_frequency is not None else cfg.frequency,time.time(),set(),history,regional=regional_frequencies if manual_frequency is None else None)
         choices=[{k:r[k] for k in ('id','name','country','grid','snr')} for r in choices]
-        data=dict(status,rotation_strategy='manual' if override else 'fixed-grid' if target else strategy,control_session=control_session,control_choices=choices,control_error=control_error,manual_override=list(override) if override else None,**({'target_grid':grid_label} if grid_label else {}),**(lifecycle.status() if rolling else {}))
+        data=dict(status,rotation_strategy='manual' if override else 'fixed-grid' if target else strategy,control_session=control_session,control_choices=choices,control_error=control_error,manual_override=list(override) if override else None,manual_frequency_khz=manual_frequency,**({'target_grid':grid_label} if grid_label else {}),**(lifecycle.status() if rolling else {}))
         write_status(data)
     def apply_control(current=None):
-        nonlocal override,control_error
+        nonlocal override,control_error,manual_frequency
         request=consume_override(control_session)
         if request is None:return False
         action,value=request
         old=override
+        if action in ('frequency','auto-frequency'):
+            try:new=validate_frequency(value) if action=='frequency' else None
+            except ValueError as exc:control_error=str(exc);return False
+            desired=new if new is not None else regional_frequencies.get(current['region'],cfg.frequency) if current else cfg.frequency
+            if current and not current['min_khz']<=desired<=current['max_khz']:
+                control_error='Frequency outside current receiver coverage';return False
+            manual_frequency=new;control_error=''
+            return False
         if action=='auto':
-            override=None;control_error=''
+            override=None;manual_frequency=None;control_error=''
             return old is not None
         if action=='grid':
             try:grid_center(value)
@@ -290,7 +304,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         stop=True
     old={s:signal.signal(s,halt) for s in (signal.SIGINT,signal.SIGTERM)}
     try:
-        pool=ranked(rows,available_rules(rules,health),cfg.frequency,time.time(),used,history,restrict,strategy=strategy,activity=activity,seed=seed,target=target,max_distance=max_distance)
+        pool=selection(time.time(),used,None,seed,available_rules(rules,health))
         if not pool and not continuous: raise ValueError('No approved available KiwiSDR matches frequency/region/cooldown')
         while not stop and time.monotonic()<deadline:
             # In continuous mode, the persisted cooldown is the reuse gate.
@@ -319,6 +333,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             if not lifecycle.tick(handoff=True):
                 print(lifecycle.error,flush=True); return False
             r=pool[0]
+            visit_frequency=r['frequency_khz']
             if not continuous: used.add(r['id'])
             seconds=min(float('inf') if target or override else dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
@@ -327,11 +342,11 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             nxt=[x for x in nxt if x['id']!=r['id']]
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
-            status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
+            status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=visit_frequency,mode=cfg.mode,passband_hz=cfg.passband,
                         receiver=r['name'],country=r['country'],region=r['region'],grid=r['grid'],lat=r['lat'],lon=r['lon'],
                         timezone=r['timezone'],jump_at=jump,started_at=time.time(),next_receiver=next_r['name'] if next_r else None,
                         next_country=next_r['country'] if next_r else None,next_region=next_r['region'] if next_r else None,
-                        next_grid=next_r['grid'] if next_r else None)
+                        next_grid=next_r['grid'] if next_r else None,next_frequency_khz=next_r['frequency_khz'] if next_r else None)
             if "distance_km" in r:
                 status.update(distance_km=round(r["distance_km"],1),next_distance_km=round(next_r["distance_km"],1) if next_r and "distance_km" in next_r else None)
             publish(status)
@@ -339,14 +354,17 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             history[r['id']]=jump; atomic_json(history_path,history)
             low,high=cfg.passband
             cmd=['python3',os.environ.get('KIWI_CLIENT_WRAPPER',str(Path(__file__).with_name('kiwi-once.py'))),'-s',r['host'],'-p',str(r['port']),'-u',os.environ.get('KIWI_LISTENER_NAME','radio-stream RX'),
-                 '-f',str(cfg.frequency),'-m',cfg.mode,'-L',str(low),'-H',str(high),'--nc','--nc-wav',
+                 '-f',str(visit_frequency),'-m',cfg.mode,'-L',str(low),'-H',str(high),'--nc','--nc-wav',
                  '--connect-retries=1','--busy-retries=1','--socket-timeout=10','--tlimit='+str(max(1,math.ceil(seconds)))]
             hour=local_hour(r,time.time())
             _,window=activity_window(hour)
             if "distance_km" in r: print(f'Target distance: {r["distance_km"]:.1f} km from cell center',flush=True)
             print('Listening:',r['name'],r['country'],f'local {int(hour):02d}:{int(hour*60)%60:02d} ({window});',round(seconds),'seconds',flush=True)
             heartbeat.unlink(missing_ok=True)
-            rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat)))
+            tune_path=Path('/run/radio')/f'kiwi-tune-{visit}.json'
+            tune_ack=tune_path.with_suffix('.ack')
+            pending_tune=None
+            rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat),KIWI_TUNE_FILE=str(tune_path)))
             playback=spawn(['ffmpeg','-hide_banner','-nostdin','-loglevel','warning','-i','pipe:0','-ar','48000','-ac','1','-f','pulse','rx_audio'],stdin=rx.stdout)
             rx.stdout.close()
             failed=False; got_audio=False; encoder_failed=False; skipped=None
@@ -359,14 +377,37 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     encoder_failed=True; break
                 if before!=(lifecycle.process,lifecycle.reason):
                     publish(status)
-                old_control=(override,control_error)
+                old_control=(override,control_error,manual_frequency)
                 if apply_control(r):
                     skipped='override'
                     break
-                if old_control!=(override,control_error):
+                desired=tuned_frequency(r)
+                if desired!=visit_frequency and pending_tune is None:
+                    if r['min_khz']<=desired<=r['max_khz']:
+                        atomic_json(tune_path,dict(frequency_khz=desired,mode=cfg.mode,low=low,high=high))
+                        pending_tune=(desired,time.monotonic())
+                    else:
+                        # Automatic frequency cannot be restored on this receiver.
+                        skipped='override';break
+                if pending_tune:
+                    try:ack=json.loads(tune_ack.read_text())
+                    except (OSError,ValueError):ack={}
+                    if ack.get('frequency_khz')==pending_tune[0]:
+                        visit_frequency=pending_tune[0];pending_tune=None
+                        tune_ack.unlink(missing_ok=True)
+                        status['frequency_khz']=visit_frequency
+                        mark=None # mixed-frequency sample must not enter learning
+                        publish(status)
+                    elif time.monotonic()-pending_tune[1]>10:
+                        control_error='Retune not acknowledged'
+                        pending_tune=None
+                        tune_path.unlink(missing_ok=True)
+                        publish(status)
+                        skipped='override';break
+                if old_control!=(override,control_error,manual_frequency):
                     follow=selection(jump,used|{r['id']},r,next_seed,available_rules(rules,health))
                     next_choice=next((x for x in follow if x['id']!=r['id']),None) if end<deadline-1 else None
-                    for field in ('country','region','grid','name'):
+                    for field in ('country','region','grid','name','frequency_khz'):
                         status['next_'+('receiver' if field=='name' else field)]=next_choice[field] if next_choice else None
                     publish(status)
                 skipped=consume_skip(visit,r['id'])
@@ -391,6 +432,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     failed=True; break
                 time.sleep(.2)
             terminate(playback); terminate(rx); playback=rx=None
+            tune_path.unlink(missing_ok=True);tune_ack.unlink(missing_ok=True)
             heartbeat.unlink(missing_ok=True)
             publish_grid()
             history[r['id']]=max(time.time(),history[r['id']]); atomic_json(history_path,history)
@@ -398,7 +440,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             if got_audio and not (failed or skipped or stop or encoder_failed) and audio_start is not None:
                 count=detected_since(mark,activity_root)
                 if count is not None:
-                    observe(activity,r['id'],cfg.frequency,sample_hour,time.monotonic()-audio_start,count)
+                    observe(activity,r['id'],visit_frequency,sample_hour,time.monotonic()-audio_start,count)
                     atomic_json(activity_path,activity)
                     print(f"Activity sample: {count} detected bursts",flush=True)
             seed=next_seed
@@ -409,7 +451,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 if failed:
                     print(f"Receiver failed: {r['name']} ({entry['consecutive_failures']}/{FAILURE_LIMIT}); "+("auto-disabled" if entry['disabled'] else "cooldown")+"; trying another receiver",flush=True)
             if stop or time.monotonic()>=deadline: break
-            publish(dict(state='kiwi_handoff',frequency_khz=cfg.frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver']))
+            publish(dict(state='kiwi_handoff',frequency_khz=visit_frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver'],next_frequency_khz=status.get('next_frequency_khz')))
             try: rows=directory()
             except (OSError,ValueError):
                 if not continuous: raise
@@ -423,9 +465,9 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         write_status({'state':'idle'})
         for s,h in old.items(): signal.signal(s,h)
 
-def discover(frequency,restrict=None,limit=25,target_grid=None,max_distance=None):
+def discover(frequency,restrict=None,limit=25,target_grid=None,max_distance=None,regional=None):
     target=grid_center(target_grid) if target_grid else None
-    rows=list(r for r in candidates(directory(),frequency) if region_match(r,restrict))
+    rows=list(r for r in candidates(directory(),frequency,regional) if region_match(r,restrict))
     if target is not None:
         for r in rows:r['distance_km']=distance_km(r['lat'],r['lon'],target)
         rows=[r for r in rows if max_distance is None or r['distance_km']<=max_distance]
@@ -433,7 +475,7 @@ def discover(frequency,restrict=None,limit=25,target_grid=None,max_distance=None
     else:rows.sort(key=lambda r:-score(r,time.time()))
     for r in rows[:limit]:
         distance=f"{r['distance_km']:.1f} km  " if target is not None else ''
-        print(f"{distance}{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
+        print(f"{distance}{r['id']} http://{r['host']}:{r['port']}  {r['region']} {r['grid']}  {r['frequency_khz']:g} kHz  SNR {r['snr']:g}  free {r['free']}  limits={r['limits']}  {r['name']}")
     print(f'{len(rows)} candidates; not permission to stream.')
 
 if __name__=='__main__':

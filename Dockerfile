@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates ffmpeg flameshot git gromit-mpx openbox pulseaudio pulseaudio-utils \
-    libegl1 libopengl0 python3 python3-numpy python3-png \
+    libegl1 libopengl0 python3 python3-numpy python3-png python3-yaml \
     x11-utils x11vnc xterm xvfb novnc websockify \
     && rm -rf /var/lib/apt/lists/*
 
@@ -48,7 +48,7 @@ COPY radio.py /opt/radio/radio.py
 COPY session.py /opt/radio/session.py
 COPY youtube_live.py /opt/radio/youtube_live.py
 COPY tuning_status.py /opt/radio/tuning_status.py
-COPY twitch_live.py kiwi_director.py kiwi-once.py receiver_display.py broadcast_audio.py broadcast_lifecycle.py receiver_activity.py narration.py rotation_control.py stream_cli.py /opt/radio/
+COPY twitch_live.py kiwi_director.py kiwi-once.py receiver_display.py broadcast_audio.py broadcast_lifecycle.py receiver_activity.py narration.py session_profile.py rotation_control.py stream_cli.py /opt/radio/
 COPY stream.sh /opt/stream.sh
 RUN chmod +x /opt/stream.sh && mkdir -p /state && chown radio:radio /state
 USER radio

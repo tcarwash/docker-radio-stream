@@ -1,0 +1,18 @@
+# Frequencies in kHz. Illustrative choices, not confirmed activity.
+receiver: kiwi
+rotate: global
+continuous: true
+dwell_minutes: 20
+rollover_hours: 24
+offline_seconds: 120
+rx_freq_khz: 7110
+mode: usb
+bandwidth_hz: 3000
+stream_gain_db: 8
+# Optional per-region receive frequencies, applied at receiver selection.
+regional_frequencies_khz:
+  europe: 7045
+  north-america-east: 7110
+  north-america-west: 7110
+  # south-america: 7110
+  # east-asia: 7045

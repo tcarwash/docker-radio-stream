@@ -113,7 +113,8 @@ def display_model(status, now=None):
     receiver=status.get("receiver") or ("External PulseAudio feed" if external else "No receiver connected")
     if not location: location="Receiver audio" if external else "Remote receiver" if active or connecting else "Awaiting session"
     nxt=status.get("next_country")
-    next_label="  ·  ".join(x for x in (nxt,status.get("next_grid")) if x)
+    next_freq=status.get("next_frequency_khz")
+    next_label="  ·  ".join(x for x in (nxt,status.get("next_grid"),f"{next_freq:g} kHz" if next_freq is not None else None) if x)
     if switching:
         receiver="Selecting next available receiver"
         location="Receiver handoff"
@@ -238,6 +239,8 @@ def main():
         query.trace_add("write",update);update()
         listing.bind("<Double-Button-1>",select)
         tk.Button(dialog,text="Take control",command=select).pack(pady=8)
+        tk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=4)
+        dialog.bind("<Escape>",lambda e:dialog.destroy())
         dialog.grab_set();entry.focus_set()
     def pick_grid():
         from tkinter import simpledialog
@@ -251,36 +254,90 @@ def main():
             except (ValueError,OSError) as exc:
                 from tkinter import messagebox
                 messagebox.showerror("Invalid target",str(exc),parent=root)
+    popup=None
+    def close_menu(*_):
+        nonlocal popup
+        if popup is not None:
+            try:popup.grab_release();popup.destroy()
+            except tk.TclError:pass
+            popup=None
+    def pick_frequency():
+        from tkinter import simpledialog
+        session=current.get("control_session")
+        value=simpledialog.askstring("Manual frequency","Receive frequency in kHz (e.g. 7110 or 14070.5):",initialvalue=str(current.get("frequency_khz",7110)),parent=root)
+        if value is not None:
+            try:
+                from session_profile import frequency
+                request_override(session,"frequency",str(frequency(value)))
+            except (ValueError,OSError) as exc:
+                from tkinter import messagebox
+                messagebox.showerror("Invalid frequency",str(exc),parent=root)
     def menu(event):
-        m=tk.Menu(root,tearoff=False,bg=panel,fg=fg,activebackground="#345b62",activeforeground=fg)
-        if current.get("visit") and current.get("receiver_id"):
-            m.add_command(label="Skip receiver…",command=do_skip)
-        else:m.add_command(label="Skip receiver…",state="disabled")
-        if current.get("control_session"):
-            session=current["control_session"]
-            m.add_separator()
-            m.add_command(label="Choose receiver…",command=pick_receiver)
-            m.add_command(label="Target grid…",command=pick_grid)
-            countries=tk.Menu(m,tearoff=False,bg=panel,fg=fg)
-            names={r.get("country") for r in current.get("control_choices",[])}
-            if current.get("country"):names.add(current["country"])
-            for name in sorted(n for n in names if n):
-                countries.add_command(label=name,command=lambda n=name,s=session:override("country",n,s))
-            m.add_cascade(label="Target country",menu=countries)
-            m.add_command(label="Return to auto",command=lambda s=session:override("auto",session=s),state="normal" if current.get("manual_override") else "disabled")
-            if current.get("control_error"):
-                m.add_command(label=current["control_error"],state="disabled")
-        m.add_separator()
-        for source,label in ((RX_SOURCE,"Receiver audio"),(MIC_SOURCE,"Microphone")):
+        nonlocal popup
+        if popup is not None:
+            close_menu();return "break"
+        popup=tk.Toplevel(root);popup.title("Stream controls");popup.configure(bg=panel)
+        popup.overrideredirect(True);popup.attributes("-topmost",True)
+        win=popup
+        def item(label,fn,enabled=True):
+            def invoke():
+                close_menu()
+                fn()
+            tk.Button(win,text=label,command=invoke,state="normal" if enabled else "disabled",anchor="w",
+                      bg=panel,fg=fg,activebackground="#345b62",activeforeground=fg,disabledforeground=muted,
+                      relief="flat",padx=12,pady=6).pack(fill="x")
+        def rule():tk.Frame(win,bg=line,height=1).pack(fill="x",padx=8,pady=3)
+        def choose_country():
+            from tkinter import simpledialog
+            names=sorted({r["country"] for r in current.get("control_choices",[]) if r.get("country")} | ({current["country"]} if current.get("country") else set()))
+            if not names:return
+            dialog=tk.Toplevel(root);dialog.title("Target country");dialog.attributes("-topmost",True);dialog.transient(root)
+            listing=tk.Listbox(dialog,width=38,height=min(15,len(names)))
+            listing.pack(padx=12,pady=8)
+            for name in names:listing.insert("end",name)
+            session=current.get("control_session")
+            def choose(*_):
+                if listing.curselection():
+                    override("country",names[listing.curselection()[0]],session)
+                    dialog.destroy()
+            tk.Button(dialog,text="Select",command=choose).pack(pady=4)
+            tk.Button(dialog,text="Cancel",command=dialog.destroy).pack(pady=4)
+            listing.bind("<Double-Button-1>",choose);dialog.bind("<Escape>",lambda e:dialog.destroy())
+            dialog.grab_set();listing.focus_set()
+        item("Skip receiver…",do_skip,bool(current.get("visit") and current.get("receiver_id")))
+        session=current.get("control_session")
+        if session:
+            rule()
+            item("Choose receiver…",pick_receiver)
+            item("Target grid…",pick_grid)
+            item("Target country…",choose_country)
+            item("Change frequency…",pick_frequency)
+            item("Restore automatic frequency",lambda:override("auto-frequency",session=session),current.get("manual_frequency_khz") is not None)
+            item("Return to auto",lambda:override("auto",session=session),bool(current.get("manual_override") or current.get("manual_frequency_khz") is not None))
+        rule()
+        for source,label in ((RX_SOURCE,"receiver audio"),(MIC_SOURCE,"microphone")):
             state=source_muted(source)
             def toggle(s=source,v=state):
                 try:mute(s,not v)
                 except Exception as exc:
                     from tkinter import messagebox
                     messagebox.showerror("Audio control",str(exc),parent=root)
-            m.add_command(label=f"{'Unmute' if state else 'Mute'} {label}" if state is not None else f"{label} unavailable",command=toggle,state="normal" if state is not None else "disabled")
-        try:m.tk_popup(event.x_root,event.y_root)
-        finally:m.grab_release()
+            item(f"{'Unmute' if state else 'Mute'} {label}" if state is not None else f"{label.capitalize()} unavailable",toggle,state is not None)
+        rule()
+        item("Close menu  (Esc)",lambda:None)
+        win.update_idletasks()
+        x=min(event.x_root,root.winfo_screenwidth()-win.winfo_reqwidth()-4)
+        y=min(event.y_root,root.winfo_screenheight()-win.winfo_reqheight()-4)
+        win.geometry(f"+{max(0,x)}+{max(0,y)}")
+        def outside(e):
+            if not (win.winfo_rootx()<=e.x_root<win.winfo_rootx()+win.winfo_width() and win.winfo_rooty()<=e.y_root<win.winfo_rooty()+win.winfo_height()):
+                close_menu();return "break"
+        win.bind("<Escape>",close_menu)
+        win.bind("<ButtonPress-1>",outside,add="+")
+        win.bind("<ButtonPress-3>",outside,add="+")
+        win.protocol("WM_DELETE_WINDOW",close_menu)
+        win.grab_set();win.focus_force()
+        return "break"
     audio_state={RX_SOURCE:None,MIC_SOURCE:None}
     def refresh_audio():
         for source in audio_state:audio_state[source]=source_muted(source)
@@ -298,6 +355,7 @@ def main():
         txt(18,83,"  ·  ".join(x for x in (m["mode"],m["bw"]) if x),"label",muted)
         c.create_line(326,40,326,105,fill=line)
         if m["broadcast"]:txt(18,101,m["broadcast"],"tiny",m["footer_color"],max_width=300)
+        if current.get("manual_frequency_khz") is not None:txt(250,83,"MANUAL FREQ","tiny","#e7b85f")
         txt(342,38,m["location"],"label",fg,max_width=width-356)
         txt(342,63,m["receiver"],"small",muted,max_width=width-356)
         # Long receiver names are clipped with an ellipsis.
