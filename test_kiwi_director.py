@@ -21,6 +21,21 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(d.ranked(self.rows,self.rules,7110,t,{"nl"},{})[0]["id"],"us")
         self.assertEqual(d.ranked(self.rows,{},7110,t,set(),{}),[])
         self.assertEqual(d.ranked(self.rows,self.rules,7110,t,set(),{"nl":t,"us":t}),[])
+    def test_evening_wins_over_signal_strength(self):
+        from datetime import datetime,timezone
+        when=datetime(2026,12,3,19,39,tzinfo=timezone.utc).timestamp()
+        chile=dict(timezone='America/Santiago',snr=5,free=2)
+        india=dict(timezone='Asia/Kolkata',snr=60,free=30)
+        europe=dict(timezone='Europe/Berlin',snr=0,free=2)
+        self.assertGreater(d.score(chile,when,india),d.score(india,when,india))
+        self.assertGreater(d.score(europe,when,chile),d.score(chile,when,chile))
+    def test_continuity_is_small(self):
+        from datetime import datetime,timezone
+        when=datetime(2026,12,3,19,39,tzinfo=timezone.utc).timestamp()
+        a=dict(timezone='America/Santiago',snr=10,free=3)
+        b=dict(timezone='America/Argentina/Buenos_Aires',snr=10,free=3)
+        self.assertEqual(d.score(a,when,b),d.score(a,when,a))
+        self.assertGreater(d.score(a,when,a),d.score(a,when,dict(timezone='Asia/Kolkata')))
     def test_capacity_and_endpoint_pinning(self):
         self.rows[0]["users"]="3"
         self.rows[1]["url"]="http://different.example:8073"

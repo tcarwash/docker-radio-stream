@@ -208,7 +208,7 @@ docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
   --minutes 240 --receiver kiwi --rotate global --dwell-minutes 20
 ```
 
-Local evening (20:30 center), receiver SNR and spare slots rank the pool.
+Local activity windows rank the pool first: 17:00–23:00 evening, 15:00–17:00 late afternoon, 23:00–00:00 late evening, 12:00–15:00 afternoon, 00:00–02:00 after midnight, 06:00–12:00 morning, then overnight. SNR, spare slots and proximity to the previous receiver time zone only rank receivers within the same window. The director logs the selected local time and window. This is a heuristic, not measured activity.
 The encoder remains running across handoffs; one receiver at a time,
 at least two spare slots at discovery, no preemption, no reconnect or
 redirect, and no reuse within a session. Startup audio timeout is 15 s,

@@ -89,13 +89,31 @@ def local_hour(r,when):
         return d.hour+d.minute/60
     return (when/3600+r['lon']/15)%24
 
-def score(r,when):
-    # Smooth prime-time heuristic centered at 20:30 local, not measured usage.
-    hour=local_hour(r,when)
-    distance=abs((hour-20.5+12)%24-12)
-    return 65*max(0,1-distance/9)+.6*max(-10,min(60,r['snr']))+min(r['free'],6)*2
+def activity_window(hour):
+    # Civil-time proxy for operator activity, NOT observed on-air traffic.
+    # Approaching evening is preferred over the tail of yesterday's activity.
+    if 17 <= hour < 23: return 6, 'evening'
+    if 15 <= hour < 17: return 5, 'late afternoon'
+    if 23 <= hour < 24: return 4, 'late evening'
+    if 12 <= hour < 15: return 3, 'afternoon'
+    if 0 <= hour < 2: return 2, 'after midnight'
+    if 6 <= hour < 12: return 1, 'morning'
+    return 0, 'overnight'
 
-def ranked(rows, rules, frequency, when, used, history, restrict=None):
+def score(r,when,previous=None):
+    hour=local_hour(r,when)
+    tier,_=activity_window(hour)
+    distance=abs((hour-20.5+12)%24-12)
+    time_fit=8*max(0,1-distance/12)
+    quality=8*max(0,min(45,r['snr']))/45+min(r['free'],6)/3
+    continuity=0
+    if previous is not None:
+        offset=abs((hour-local_hour(previous,when)+12)%24-12)
+        continuity=3*max(0,1-offset/3)
+    # A 30-point tier gap exceeds all within-tier terms combined.
+    return tier*30+time_fit+quality+continuity
+
+def ranked(rows, rules, frequency, when, used, history, restrict=None, previous=None):
     out=[]
     for r in candidates(rows,frequency):
         key=(r['id'],r['host'],r['port'])
@@ -103,7 +121,7 @@ def ranked(rows, rules, frequency, when, used, history, restrict=None):
         r.update(rules[key])
         if when-history.get(r['id'],0)<60*r['cooldown_minutes']: continue
         out.append(r)
-    return sorted(out,key=lambda r:(-score(r,when),r['id']))
+    return sorted(out,key=lambda r:(-score(r,when,previous),r['id']))
 
 def atomic_json(path,data):
     p=Path(path); p.parent.mkdir(parents=True,exist_ok=True)
@@ -161,6 +179,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     def publish(status):
         write_status(dict(status,**lifecycle.status()) if rolling else status)
     any_audio=False
+    previous=None
     stop=False; rx=playback=None
     def halt(*_):
         nonlocal stop
@@ -174,7 +193,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             # Bounded sessions retain the original one-visit-per-ID rule.
             if continuous: rules=approved(rules_path)
             eligible_rules=available_rules(rules,health)
-            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict)
+            pool=ranked(rows,eligible_rules,cfg.frequency,time.time(),used,history,restrict,previous)
             if not pool:
                 if not continuous:
                     print('Approved receiver pool exhausted; ending stream',flush=True); break
@@ -197,7 +216,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             if not continuous: used.add(r['id'])
             seconds=min(dwell*60,r['max_session_minutes']*60,deadline-time.monotonic())
             end=time.monotonic()+seconds; jump=time.time()+seconds
-            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict)
+            nxt=ranked(rows,available_rules(rules,health),cfg.frequency,jump,used|{r['id']},history,restrict,r)
             next_r=nxt[0] if nxt and end<deadline-1 else None
             visit=uuid.uuid4().hex
             status=dict(state='kiwi_connecting',visit=visit,receiver_id=r['id'],frequency_khz=cfg.frequency,mode=cfg.mode,passband_hz=cfg.passband,
@@ -212,7 +231,9 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             cmd=['python3',os.environ.get('KIWI_CLIENT_WRAPPER',str(Path(__file__).with_name('kiwi-once.py'))),'-s',r['host'],'-p',str(r['port']),'-u',os.environ.get('KIWI_LISTENER_NAME','radio-stream RX'),
                  '-f',str(cfg.frequency),'-m',cfg.mode,'-L',str(low),'-H',str(high),'--nc','--nc-wav',
                  '--connect-retries=1','--busy-retries=1','--socket-timeout=10','--tlimit='+str(max(1,math.ceil(seconds)))]
-            print('Listening:',r['name'],r['country'],'for',round(seconds),'seconds',flush=True)
+            hour=local_hour(r,time.time())
+            _,window=activity_window(hour)
+            print('Listening:',r['name'],r['country'],f'local {int(hour):02d}:{int(hour*60)%60:02d} ({window});',round(seconds),'seconds',flush=True)
             heartbeat.unlink(missing_ok=True)
             rx=spawn(cmd,stdout=subprocess.PIPE,env=dict(os.environ,KIWI_AUDIO_HEARTBEAT=str(heartbeat)))
             playback=spawn(['ffmpeg','-hide_banner','-nostdin','-loglevel','warning','-i','pipe:0','-ar','48000','-ac','1','-f','pulse','rx_audio'],stdin=rx.stdout)
@@ -249,6 +270,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             heartbeat.unlink(missing_ok=True)
             publish_grid()
             history[r['id']]=max(time.time(),history[r['id']]); atomic_json(history_path,history)
+            if got_audio: previous=r
             if encoder_failed: return False
             if not stop and not skipped and (failed or got_audio):
                 entry=update_health(health,r['id'],'failed' if failed else 'ok')
