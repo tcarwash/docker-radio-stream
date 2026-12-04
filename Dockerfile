@@ -44,6 +44,13 @@ COPY tools/websdr/websdr_bridge.js tools/websdr/LICENSE /opt/radio/websdr/
 RUN apt-get update && apt-get install -y --no-install-recommends libhamlib-utils python3-tk \
     && rm -rf /var/lib/apt/lists/*
 
+# Offline country/time-zone lookup for opt-in directory auto-enrollment.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv tzdata \
+    && python3 -m venv /opt/kiwi-geo \
+    && /opt/kiwi-geo/bin/pip install --no-cache-dir 'timezonefinder==6.5.9' \
+    && rm -rf /var/lib/apt/lists/*
+ENV KIWI_GEO_PACKAGES=/opt/kiwi-geo/lib/python3.12/site-packages
+
 COPY radio.py /opt/radio/radio.py
 COPY session.py /opt/radio/session.py
 COPY youtube_live.py /opt/radio/youtube_live.py

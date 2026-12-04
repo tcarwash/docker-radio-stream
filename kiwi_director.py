@@ -94,7 +94,7 @@ def candidates(rows, frequency, regional=None):
         except (KeyError,ValueError,TypeError,AttributeError): continue
 
 def approved(path):
-    entries=json.loads(Path(path).read_text())
+    entries=json.loads(Path(path).read_text()) if Path(path).exists() else []
     result={}
     for x in entries:
         if x.get('approved') is not True or x.get('operator_policy') == 'denied': continue
@@ -109,6 +109,54 @@ def approved(path):
         if key in result: raise ValueError('duplicate approved receiver')
         result[key]=dict(country=x['country'],timezone=x['timezone'],max_session_minutes=dwell,cooldown_minutes=cooldown)
     return result
+
+def auto_enroll_enabled(path):
+    """Explicit deployment opt-in; directory access is not operator consent."""
+    policy=Path(path).with_name('kiwi-auto-enroll.json')
+    if not policy.exists(): return False
+    return json.loads(policy.read_text()).get('enabled') is True
+
+
+def auto_enroll_rules(path, rows, frequency, rules, locate, regional=None):
+    """All newly eligible IDs; existing explicit choices always take precedence."""
+    known={x['id'] for x in json.loads(Path(path).read_text())} if Path(path).exists() else set()
+    out=dict(rules)
+    for r in candidates(rows,frequency,regional):
+        if r['id'] in known: continue
+        country,tz=locate(r)
+        if not country or not tz: continue
+        out[(r['id'],r['host'],r['port'])]=dict(country=country,timezone=tz,max_session_minutes=20,cooldown_minutes=120)
+    return out
+
+
+def geo_lookup():
+    """Resolve country and timezone offline; cache repeated coordinate lookups."""
+    import sys
+    from functools import lru_cache
+    dependency_dir=os.environ.get('KIWI_GEO_PACKAGES','/state/arcade/kiwi-geo')
+    if Path(dependency_dir).is_dir(): sys.path.insert(0,dependency_dir)
+    try:
+        from timezonefinder import TimezoneFinder
+    except ImportError as exc:
+        raise ValueError("Auto-enrollment requires timezonefinder; rebuild the base image or install the geographic dependencies") from exc
+    tf=TimezoneFinder()
+    names={}
+    for line in Path('/usr/share/zoneinfo/iso3166.tab').read_text().splitlines():
+        if line and not line.startswith('#'):
+            k,v=line.split('\t',1); names[k]=v
+    zones={}
+    for line in Path('/usr/share/zoneinfo/zone.tab').read_text().splitlines():
+        if line and not line.startswith('#'):
+            code,_,zone,*_=line.split('\t');zones[zone]=names.get(code,code)
+    @lru_cache(maxsize=8192)
+    def locate_coords(lat,lon):
+        tz=tf.timezone_at(lat=lat,lng=lon)
+        if tz and tz in zones:
+            try: ZoneInfo(tz)
+            except Exception: return '', ''
+            return zones[tz],tz
+        return '', ''
+    return lambda r:locate_coords(r['lat'],r['lon'])
 
 def local_hour(r,when):
     if 'timezone' in r:
@@ -214,7 +262,9 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     from radio import spawn, terminate
     from tuning_status import write_status
     rules=approved(rules_path)
-    if not rules: raise ValueError('No enabled KiwiSDRs configured. Use --discover to find candidates.')
+    auto_enroll=auto_enroll_enabled(rules_path)
+    if not rules and not auto_enroll: raise ValueError('No enabled KiwiSDRs configured. Use --discover to find candidates.')
+    locate=geo_lookup() if auto_enroll else None
     try: history=json.loads(Path(history_path).read_text())
     except FileNotFoundError: history={}
     health_path=Path(history_path).with_name('kiwi-health.json')
@@ -237,6 +287,11 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
     except (OSError,ValueError):
         if not continuous: raise
         rows=[]
+    def current_rules():
+        explicit=approved(rules_path)
+        if locate is None: return explicit
+        return auto_enroll_rules(rules_path,rows,cfg.frequency,explicit,locate,regional_frequencies)
+    if auto_enroll: rules=current_rules()
     deadline=float('inf') if continuous else time.monotonic()+minutes*60
     rolling=continuous or getattr(cfg,'stream_provider',None)=='twitch'
     lifecycle=EncoderLifecycle(cfg.stream_command,spawn,terminate,interval=rollover_hours*3600 if rolling else None,offline=offline_seconds,recovery=rolling,refresh_title=refresh_title)
@@ -309,7 +364,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
         while not stop and time.monotonic()<deadline:
             # In continuous mode, the persisted cooldown is the reuse gate.
             # Bounded sessions retain the original one-visit-per-ID rule.
-            if continuous: rules=approved(rules_path)
+            if continuous or auto_enroll: rules=current_rules()
             eligible_rules=available_rules(rules,health)
             apply_control()
             pool=selection(time.time(),used,previous,seed,eligible_rules)

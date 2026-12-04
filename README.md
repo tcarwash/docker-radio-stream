@@ -192,7 +192,7 @@ geographically diverse candidate configuration on the host (requires uv;
 the private venv uses timezonefinder 6.5.9):
 
 ```sh
-./discover-kiwi.sh --rx-freq-khz 7110 --limit 48
+./discover-kiwi.sh --rx-freq-khz 7110
 ./discover-kiwi.sh --rx-freq-khz 7110 --region europe --limit 12
 ```
 
@@ -202,6 +202,25 @@ record permission. Explicit user selection is distinct from operator approval;
 operator_policy=denied always excludes the receiver. No receiver list with
 live approvals is distributed. The export preserves existing entries and
 defaults new entries to pending. Do not infer permission from an open API.
+
+**Opt-in automatic enrollment:** for deployments where you have reviewed
+applicable operator policies, create `config/kiwi-auto-enroll.json` with
+`{"enabled": true}` (the shipped example is disabled). Rebuild the base
+image to include the offline timezone database. With this policy enabled,
+the director admits all new directory candidates that pass the existing
+frequency, availability, capacity, and geographic checks, at startup and
+after every directory refresh, without requiring an export. The host
+exporter also enrolls newly discovered candidates when this policy is on;
+its default is now all eligible entries, with `--limit` optional. Existing
+explicit approvals, pending or denied entries, and ID-based health/manual
+exclusions take precedence. New receivers use a maximum 20-minute visit
+and 120-minute cooldown, subject to operator-enforced limits. Unknown
+locations are skipped. Runtime auto-enrollment does not rewrite the
+read-only config; failures and exclusions still persist in the state
+volume. Disable the policy to return to explicit approvals only. An open
+API or successful connection does not establish rebroadcast permission.
+`--discover` remains a read-only preview, not a receiver connection.
+
 
 ```sh
 docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
@@ -333,8 +352,9 @@ docker compose exec radio /opt/stream.sh --rx-freq-khz 7110 \
   --target-grid CN85 --max-distance-km 300 --discover
 ```
 
-Discovery includes unapproved candidates; sessions only use the enabled
-pool and respect health, capacity, frequency coverage, exclusion and
+Discovery includes unapproved candidates; sessions use the explicitly enabled
+pool plus eligible new directory candidates when auto-enrollment is enabled,
+and respect health, capacity, frequency coverage, exclusion and
 cooldown restrictions. Geographic proximity is not a guarantee of
 propagation or reception quality.
 

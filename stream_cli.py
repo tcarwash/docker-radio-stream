@@ -93,9 +93,9 @@ def main():
         if rotating:
             # configure() validates the common output settings. The director
             # chooses approved endpoints itself, never this placeholder.
-            from kiwi_director import approved
+            from kiwi_director import approved, auto_enroll_enabled
             rules = approved(env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json"))
-            if not rules:
+            if not rules and not auto_enroll_enabled(env.get("KIWI_APPROVED_FILE","/config/kiwi-approved.json")):
                 raise ValueError("No enabled KiwiSDRs configured. Use --discover.")
             with tempfile.TemporaryDirectory() as tmp:
                 path=Path(tmp)/"map.json"

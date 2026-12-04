@@ -14,3 +14,6 @@ ragtime-state/
 sources/
 *.flv
 *.log
+
+config/kiwi-auto-enroll.json
+config/kiwi-approved.before-*.json
