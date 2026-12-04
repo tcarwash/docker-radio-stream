@@ -27,4 +27,18 @@ class ProfileTests(unittest.TestCase):
         for bad in ('nan','inf',0,-1,30001,True):
             with self.assertRaises(ValueError):frequency(bad)
         self.assertEqual(frequency('14070.125'),14070.125)
+    def test_provider_selection(self):
+        from session_profile import select_output
+        env={"TWITCH_STREAM_KEY":"test-twitch","YT_STREAM_KEY":"test-youtube","STREAM_OUTPUT":"test.flv"}
+        select_output(env,"twitch")
+        self.assertEqual(env,{"TWITCH_STREAM_KEY":"test-twitch","STREAM_PROVIDER":"twitch"})
+        select_output(env,output="test.flv")
+        self.assertEqual(env,{"STREAM_OUTPUT":"test.flv"})
+        self.assertEqual(merge_tokens(["--stream-provider","twitch"],["--output","test.flv"]),["--output","test.flv"])
+        self.assertEqual(merge_tokens(["--output","test.flv"],["--stream-provider","twitch"]),["--stream-provider","twitch"])
+        with self.assertRaises(ValueError):select_output(env,"twitch","test.flv")
+    def test_provider_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/"p.yaml";p.write_text("stream_provider: twitch\n")
+            self.assertEqual(load_profile(p,d.REGIONS)[0],["--stream-provider","twitch"])
 if __name__=='__main__':unittest.main()

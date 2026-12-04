@@ -1,4 +1,5 @@
 # Frequencies in kHz. Illustrative choices, not confirmed activity.
+stream_provider: twitch
 receiver: kiwi
 rotate: global
 continuous: true

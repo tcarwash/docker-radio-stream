@@ -17,7 +17,7 @@ def load_profile(path,regions):
         data=yaml.safe_load(Path(path).read_text()) or {}
     except (OSError,yaml.YAMLError) as exc:raise ValueError(f'Invalid profile: {exc}') from exc
     if not isinstance(data,dict):raise ValueError('Profile must be a mapping')
-    fields={'rx_freq_khz','minutes','continuous','rollover_hours','offline_seconds','output','audio_source','stream_gain_db','mode','bandwidth_hz','no_narration','title','no_title_update','receiver','rotate','target_grid','max_distance_km','dwell_minutes','region','activity_recordings'}
+    fields={'rx_freq_khz','minutes','continuous','rollover_hours','offline_seconds','stream_provider','output','audio_source','stream_gain_db','mode','bandwidth_hz','no_narration','title','no_title_update','receiver','rotate','target_grid','max_distance_km','dwell_minutes','region','activity_recordings'}
     extra=set(data)-fields-{'regional_frequencies_khz'}
     if extra:raise ValueError(f'Unknown profile keys: {", ".join(map(str,extra))}')
     regional=data.pop('regional_frequencies_khz',{})
@@ -42,6 +42,7 @@ def merge_tokens(defaults,cli):
     # Each value here was generated from a known profile field.
     explicit={x.split('=',1)[0] for x in cli if x.startswith('--')}
     if explicit & {'--rotate','--target-grid'}:explicit.update({'--rotate','--target-grid'})
+    if explicit & {'--stream-provider','--output'}:explicit.update({'--stream-provider','--output'})
     if explicit & {'--continuous','--minutes'}:explicit.update({'--continuous','--minutes'})
     out=[];i=0
     while i<len(defaults):
@@ -49,3 +50,17 @@ def merge_tokens(defaults,cli):
         if flag not in explicit:out.extend(defaults[i:i+size])
         i+=size
     return out+cli
+
+
+def select_output(env,provider=None,output=None):
+    """Select a session destination without changing saved credentials."""
+    if provider and output:raise ValueError("Select stream_provider or output, not both")
+    if output:
+        env["STREAM_OUTPUT"]=output
+        for key in ("YT_STREAM_KEY","TWITCH_STREAM_KEY","STREAM_PROVIDER"):
+            env.pop(key,None)
+    elif provider:
+        if provider not in ("twitch","youtube"):raise ValueError("Unknown stream provider")
+        env["STREAM_PROVIDER"]=provider
+        env.pop("STREAM_OUTPUT",None)
+        env.pop("YT_STREAM_KEY" if provider=="twitch" else "TWITCH_STREAM_KEY",None)

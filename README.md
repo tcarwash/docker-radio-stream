@@ -466,3 +466,10 @@ in the Ragtime streaming example until they have equivalent verified
 location metadata. The settle interval is conservative, not a proof
 against arbitrarily delayed modem decodes. Only enable public reporting
 after verifying receiver metadata and the operator's applicable rules.
+
+A session profile may explicitly select `stream_provider: twitch` or
+`stream_provider: youtube` (CLI: `--stream-provider`). Credentials still
+come from the environment; do not put stream keys in YAML. Explicit
+provider selection overrides the environment destination for this session
+only. `--output` overrides a profile provider, and vice versa. Continuous
+mode currently requires Twitch.

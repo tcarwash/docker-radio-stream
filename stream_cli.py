@@ -23,7 +23,9 @@ def main():
     p.add_argument("--continuous", action="store_true", help="Run Twitch Kiwi reception until stopped")
     p.add_argument("--rollover-hours", type=float, default=24, help="Twitch encoder rollover interval (1–46 hours)")
     p.add_argument("--offline-seconds", type=int, default=120, help="Offline gap between planned broadcasts (30–600 seconds)")
-    p.add_argument("--output", help="Local file or streaming URL; overrides provider")
+    destination=p.add_mutually_exclusive_group()
+    destination.add_argument("--stream-provider", choices=("twitch","youtube"), help="Use existing provider credentials from environment")
+    destination.add_argument("--output", help="Local file or streaming URL; overrides provider")
     p.add_argument("--audio-source", choices=("auto", "pulse"), default="auto",
                    help="pulse uses an existing local feed, without connecting an SDR")
     p.add_argument("--stream-gain-db", type=float, default=float(os.environ.get("STREAM_GAIN_DB","8")), help="Broadcast-only audio gain in dB (default 8); peak limiter always enabled")
@@ -86,11 +88,9 @@ def main():
     env.update(RX_FREQ_KHZ=str(args.rx_freq_khz), RX_MODE=args.mode, RX_BANDWIDTH_HZ=str(args.bandwidth_hz),
                RECEIVERS_FILE=env.get("RECEIVERS_FILE","/config/receivers.json"), DISPLAY=":99",
                PULSE_SERVER="unix:/run/radio/pulse/native")
-    if args.output:
-        env["STREAM_OUTPUT"] = args.output
-        for key in ("YT_STREAM_KEY", "TWITCH_STREAM_KEY", "STREAM_PROVIDER"):
-            env.pop(key, None)
     try:
+        from session_profile import select_output
+        select_output(env,args.stream_provider,args.output)
         if rotating:
             # configure() validates the common output settings. The director
             # chooses approved endpoints itself, never this placeholder.
