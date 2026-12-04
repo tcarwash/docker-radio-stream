@@ -252,8 +252,35 @@ def update_health(health, receiver_id, outcome):
         entry.update(consecutive_failures=n,last_failure=time.time(),disabled=n>=FAILURE_LIMIT)
     return entry
 
-def available_rules(rules,health):
-    return {k:v for k,v in rules.items() if not health.get(k[0],{}).get('disabled') and not health.get(k[0],{}).get('excluded_by_user')}
+# A receiver failure is temporary, not a permanent ban. The independent
+# per-receiver cooldown in ranked() still limits when it may be visited again.
+HEALTH_RETRY_SECONDS = 20 * 60
+
+def available_rules(rules, health, when=None):
+    when = time.time() if when is None else when
+    result = {}
+    for key, rule in rules.items():
+        entry = health.get(key[0], {})
+        if entry.get('excluded_by_user'):
+            continue
+        if entry.get('disabled'):
+            failed_at = entry.get('last_failure')
+            if not isinstance(failed_at, (int, float)) or when - failed_at < HEALTH_RETRY_SECONDS:
+                continue
+        result[key] = rule
+    return result
+
+def refresh_directory(previous):
+    """Retain last known usable directory through transient fetch failures."""
+    try:
+        fresh = directory()
+    except (OSError, ValueError, KeyError) as exc:
+        print(f'Directory refresh failed ({type(exc).__name__}); using cached entries', flush=True)
+        return previous
+    if not fresh:
+        print('Directory refresh returned no receivers; using cached entries', flush=True)
+        return previous
+    return fresh
 
 def audio_age(path):
     try: return max(0,time.time()-path.stat().st_mtime)
@@ -381,10 +408,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     if apply_control():break
                     time.sleep(min(1,max(0,wake-time.monotonic())))
                 if stop: break
-                try: rows=directory()
-                except (OSError,ValueError) as exc:
-                    print('Directory refresh unavailable; waiting for next poll',flush=True)
-                    rows=[]
+                rows=refresh_directory(rows)
                 continue
             if not lifecycle.tick(handoff=True):
                 print(lifecycle.error,flush=True); return False
@@ -519,10 +543,10 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     print(f"Receiver failed: {r['name']} ({entry['consecutive_failures']}/{FAILURE_LIMIT}); "+("auto-disabled" if entry['disabled'] else "cooldown")+"; trying another receiver",flush=True)
             if stop or time.monotonic()>=deadline: break
             publish(dict(state='kiwi_handoff',frequency_khz=visit_frequency,mode=cfg.mode,next_country=status['next_country'],next_receiver=status['next_receiver'],next_frequency_khz=status.get('next_frequency_khz')))
-            try: rows=directory()
-            except (OSError,ValueError):
-                if not continuous: raise
-                rows=[]
+            if continuous:
+                rows=refresh_directory(rows)
+            else:
+                rows=directory()
         return any_audio and not stop
     finally:
         kiwi_rig.invalidate()

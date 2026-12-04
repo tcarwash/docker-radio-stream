@@ -8,6 +8,23 @@ import kiwi_director as d
 from test_kiwi_director import row
 
 class ContinuousDirectorTests(unittest.TestCase):
+    def test_failed_receiver_recovers_after_backoff_but_manual_exclusion_persists(self):
+        rules={("rx", "rx.example", 8073): {'cooldown_minutes': 120},
+               ("excluded", "excluded.example", 8073): {'cooldown_minutes': 120}}
+        health={'rx': {'disabled': True, 'last_failure': 1000, 'consecutive_failures': 2},
+                'excluded': {'excluded_by_user': True, 'disabled': True, 'last_failure': 1000}}
+        self.assertEqual(d.available_rules(rules,health,when=1000+1199),{})
+        self.assertEqual(set(d.available_rules(rules,health,when=1000+1200)),{('rx','rx.example',8073)})
+        self.assertEqual(d.available_rules(rules, {'rx': {'disabled': True}},when=10000),
+                         {('excluded','excluded.example',8073): {'cooldown_minutes': 120}})
+
+    def test_directory_refresh_keeps_cached_entries_on_transient_empty_or_error(self):
+        cached=[{'id':'existing'}]
+        with patch.object(d,'directory',side_effect=[[],OSError('temporary'),[{'id':'new'}]]):
+            self.assertIs(d.refresh_directory(cached),cached)
+            self.assertIs(d.refresh_directory(cached),cached)
+            self.assertEqual(d.refresh_directory(cached),[{'id':'new'}])
+
     def test_rollover_preserves_receiver_and_reuses_after_cooldown(self):
         clock=[1800000000.0]; origin=clock[0]; starts=[]; ends=[]; handlers={}; statuses=[]
         rows=[row('a','(52,5)','a.example'),row('b','(45,-122)','b.example')]
