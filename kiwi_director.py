@@ -12,6 +12,7 @@ import hashlib
 from receiver_activity import cursor, detected_since, observe, rank_value
 from rotation_control import consume_skip, consume_override
 from broadcast_lifecycle import EncoderLifecycle
+import kiwi_rig
 from session_profile import frequency as validate_frequency
 from datetime import datetime, timezone
 from pathlib import Path
@@ -415,6 +416,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             _,window=activity_window(hour)
             if "distance_km" in r: print(f'Target distance: {r["distance_km"]:.1f} km from cell center',flush=True)
             print('Listening:',r['name'],r['country'],f'local {int(hour):02d}:{int(hour*60)%60:02d} ({window});',round(seconds),'seconds',flush=True)
+            kiwi_rig.invalidate()
             heartbeat.unlink(missing_ok=True)
             tune_path=Path('/run/radio')/f'kiwi-tune-{visit}.json'
             tune_ack=tune_path.with_suffix('.ack')
@@ -425,6 +427,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
             failed=False; got_audio=False; encoder_failed=False; skipped=None
             startup=time.monotonic()
             mark=None; audio_start=None; sample_hour=None
+            stable_since=None; last_lease=0
             while not stop and time.monotonic()<end:
                 before=(lifecycle.process,lifecycle.reason)
                 if not lifecycle.tick():
@@ -439,6 +442,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 desired=tuned_frequency(r)
                 if desired!=visit_frequency and pending_tune is None:
                     if r['min_khz']<=desired<=r['max_khz']:
+                        kiwi_rig.invalidate(); stable_since=None
                         atomic_json(tune_path,dict(frequency_khz=desired,mode=cfg.mode,low=low,high=high))
                         pending_tune=(desired,time.monotonic())
                     else:
@@ -451,6 +455,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                         visit_frequency=pending_tune[0];pending_tune=None
                         tune_ack.unlink(missing_ok=True)
                         status['frequency_khz']=visit_frequency
+                        stable_since=time.time()
                         mark=None # mixed-frequency sample must not enter learning
                         publish(status)
                     elif time.monotonic()-pending_tune[1]>10:
@@ -476,6 +481,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 age=audio_age(heartbeat)
                 if age is not None and age<=STALL_TIMEOUT and not got_audio:
                     got_audio=True; any_audio=True
+                    stable_since=time.time()
                     audio_start=time.monotonic(); sample_hour=local_hour(r,time.time())
                     mark=cursor(activity_root)
                     status['state']='kiwi_requested'; publish(status)
@@ -485,7 +491,13 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                     break
                 if (not got_audio and time.monotonic()-startup>=STARTUP_TIMEOUT) or (got_audio and (age is None or age>STALL_TIMEOUT)):
                     failed=True; break
+                if got_audio and pending_tune is None and stable_since is not None and age is not None and age<=3 and time.monotonic()-last_lease>=1:
+                    kiwi_rig.publish(r['grid'],visit_frequency,cfg.mode,abs(high-low),stable_since,jump)
+                    last_lease=time.monotonic()
+                elif pending_tune is not None or age is None or age>3:
+                    kiwi_rig.invalidate()
                 time.sleep(.2)
+            kiwi_rig.invalidate()
             terminate(playback); terminate(rx); playback=rx=None
             tune_path.unlink(missing_ok=True);tune_ack.unlink(missing_ok=True)
             heartbeat.unlink(missing_ok=True)
@@ -513,6 +525,7 @@ def run(cfg, minutes, dwell, rules_path, history_path, restrict=None, *, continu
                 rows=[]
         return any_audio and not stop
     finally:
+        kiwi_rig.invalidate()
         for p in (playback,rx): terminate(p)
         lifecycle.stop()
         heartbeat.unlink(missing_ok=True)

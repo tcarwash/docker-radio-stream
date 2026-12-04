@@ -1,1 +1,17 @@
-{"id":"receiver-location","name":"Receiver Location","version":"1.0.0","api":1,"app":61441,"run":["python3","main.py"],"start":"with_ragtime","uses":["globus"],"seals":false}
+{
+  "id": "receiver-location",
+  "name": "Receiver Location",
+  "version": "1.1.0",
+  "api": 1,
+  "app": 61441,
+  "run": [
+    "python3",
+    "main.py"
+  ],
+  "start": "with_ragtime",
+  "uses": [
+    "globus"
+  ],
+  "seals": false,
+  "locator": true
+}

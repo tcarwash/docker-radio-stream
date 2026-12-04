@@ -41,6 +41,35 @@ s=s.replace('void MainFrame::onClock()\n{','''void MainFrame::pollReceiverHome()
 void MainFrame::onClock()
 {
     pollReceiverHome();''',1)
-# Never attribute rotated receiver spots to the configured home station.
-s=s.replace('if (!spots_ || link_.plainKiss()', 'if (!receiverHome_.empty() || !spots_ || link_.plainKiss()',1)
+# Keep the existing map home override separate from reporting. Reporting
+# uses the upstream plugin API, with a local fail-closed attribution gate.
+needle='    spot::Heard h;\n'
+assert needle in s
+s=s.replace(needle,'''    std::string remoteMode;
+    if (const char* path = std::getenv("RAGTIME_RX_GRID_FILE"))
+    {
+        (void)path;
+        std::string grid;
+        uint64_t hz = 0, ready = 0;
+        int width = 0;
+        double until = 0;
+        std::ifstream f("/run/radio/kiwi-rig-state");
+        const auto now = HostConnection::nowMs();
+        if (!(f >> grid >> hz >> remoteMode >> width >> ready >> until)
+            || now / 1000.0 >= until || e.atMs < ready * 1000
+            || e.dialHz != hz || !plugins_
+            || plugins_->reportLocatorBy() != "receiver-location"
+            || plugins_->reportLocator() != grid
+            || (remoteMode != "USB" && remoteMode != "LSB" && remoteMode != "AM"))
+            return;
+        // The callback schedules applySpotting; synchronize the receiver
+        // snapshot before queueing, including on equal-frequency handoffs.
+        applySpotting();
+    }
+    spot::Heard h;
+''',1)
+needle='    h.locator = e.locator;'
+assert needle in s
+s=s.replace(needle,'''    if (!remoteMode.empty()) h.sideband = spot::sidebandOf(remoteMode);
+    h.locator = e.locator;''',1)
 p.write_text(s)

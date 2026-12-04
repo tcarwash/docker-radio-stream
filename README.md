@@ -436,3 +436,33 @@ rather than continuing with an unknown frequency. The current Twitch
 title is not refreshed on each retune; it is updated at the normal
 broadcast start/rollover. The Control popup can be dismissed by Escape,
 outside click, or Close menu.
+
+### Ragtime PSKReporter reception reports
+
+The Kiwi director exposes a receive-only rigctld endpoint on 127.0.0.1:4532
+during director sessions. It supplies dial frequency in Hz, mode, bandwidth,
+VFO A and PTT-off state; writes (including TX and rigctl retuning) are refused.
+Use the VFO Control menu for frequency changes. The WebSDR bridge retains
+its own rigctld endpoint during configured WebSDR sessions.
+
+The Ragtime example requires upstream PR #257 (pinned merge f34c02a).
+The receiver-location plugin requests station.report_locator using the
+actual SDR's grid, never the desired target or next receiver. The plugin
+manifest declares locator permission; --plugin development launch grants
+it for that run. For an ordinary installed plugin, enable **May set the
+reporting locator** in Settings > Plugins. Enable **Report the stations
+I hear to PSKReporter** in Settings > Spotting when ready. Station identity,
+Hello/roll-call locators, and persistent settings are not changed.
+
+The streaming-only receiver-home patch adds an attribution guard at
+spotHeard: no new reports without a live Kiwi metadata lease, matching
+plugin locator and dial, and 30 seconds of stable receiver/tuning state.
+The lease expires after three seconds without refresh and is invalidated
+on retunes and handoffs. Ragtime's native spotter applies the audio-center
+frequency offset, band checks, SNR, batching, and repeat suppression.
+Previously queued valid spots retain their original receiver locator.
+This guard intentionally suppresses spotting for other receiver sources
+in the Ragtime streaming example until they have equivalent verified
+location metadata. The settle interval is conservative, not a proof
+against arbitrarily delayed modem decodes. Only enable public reporting
+after verifying receiver metadata and the operator's applicable rules.

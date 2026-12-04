@@ -12,6 +12,7 @@ from session import session_lock, _run_locked
 from tuning_status import write_status
 from broadcast_audio import filtered_command
 from narration import narration_sources
+from kiwi_rig import bridge
 from contextlib import nullcontext
 
 def main():
@@ -113,7 +114,7 @@ def main():
         if source == "auto":
             source = "websdr" if cfg.receiver.get("type") == "websdr" else "kiwi"
         command = cfg.websdr_command() if source == "websdr" else None
-        with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")), (nullcontext() if args.no_narration else narration_sources()):
+        with session_lock(env.get("SESSION_LOCK_FILE","/run/radio/session.lock")), (nullcontext() if args.no_narration else narration_sources()), (bridge() if rotating else nullcontext()):
             def refresh_title():
                 if cfg.stream_provider != "twitch" or args.no_title_update: return
                 from twitch_live import default_title, set_title, TwitchError
